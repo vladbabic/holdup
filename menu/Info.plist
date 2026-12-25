@@ -3,13 +3,13 @@
 <plist version="1.0">
 <dict>
   <key>CFBundleIdentifier</key>
-  <string>com.vladbabic.ram-queue</string>
+  <string>com.vladbabic.holdup</string>
   <key>CFBundleName</key>
-  <string>RAM Queue</string>
+  <string>Holdup</string>
   <key>CFBundleDisplayName</key>
-  <string>RAM Queue</string>
+  <string>Holdup</string>
   <key>CFBundleExecutable</key>
-  <string>RAMQueue</string>
+  <string>Holdup</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>

@@ -4,12 +4,12 @@
 # SIGN_AS can name a signing certificate. Without it the app gets a local signature, which works on this Mac only.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
-app="${1:-/Applications}/RAM Queue.app"
+app="${1:-/Applications}/Holdup.app"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/new.app/Contents/MacOS"
 cp "$here/Info.plist" "$work/new.app/Contents/Info.plist"
-swiftc -O -target "$(uname -m)-apple-macos14.0" "$here/RAMQueue.swift" -o "$work/new.app/Contents/MacOS/RAMQueue"
+swiftc -O -target "$(uname -m)-apple-macos14.0" "$here/Holdup.swift" -o "$work/new.app/Contents/MacOS/Holdup"
 codesign --force --sign "${SIGN_AS:--}" "$work/new.app" 2>/dev/null
 mkdir -p "$(dirname "$app")"
 rm -rf "$app"

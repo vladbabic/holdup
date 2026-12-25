@@ -1,6 +1,6 @@
-// The menu bar app of RAM Queue. It draws what `ramq --json` prints and changes nothing in the queue.
-//   RAMQueue                      run in the menu bar
-//   RAMQueue --render out.png     draw one line of JSON from the standard input as a picture, for tests
+// The menu bar app of Holdup. It draws what `holdup --json` prints and changes nothing in the queue.
+//   Holdup                      run in the menu bar
+//   Holdup --render out.png     draw one line of JSON from the standard input as a picture, for tests
 import AppKit
 import SwiftUI
 import UserNotifications
@@ -193,7 +193,7 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
     private var shown = ""
 
     func applicationDidFinishLaunching(_: Notification) {
-        item.autosaveName = "ram-queue"
+        item.autosaveName = "holdup"
         item.button?.target = self
         item.button?.action = #selector(toggle)
         popover.behavior = .transient
@@ -203,7 +203,7 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
         show(nil)
         let center = UNUserNotificationCenter.current()
         center.delegate = self
-        if ProcessInfo.processInfo.environment["RAMQ_STATE"] == nil {  // tests use their own state and must not ask
+        if ProcessInfo.processInfo.environment["HOLDUP_STATE"] == nil {  // tests use their own state and must not ask
             center.requestAuthorization(options: [.alert, .sound]) { allowed, error in
                 NSLog("notifications allowed: %@ %@", allowed ? "yes" : "no", error?.localizedDescription ?? "")
             }
@@ -230,8 +230,8 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
 
     private func read() {
         let process = Process(), pipe = Pipe()
-        process.executableURL = URL(fileURLWithPath: ProcessInfo.processInfo.environment["RAMQ_BIN"]
-            ?? NSHomeDirectory() + "/.ram-queue/ramq")
+        process.executableURL = URL(fileURLWithPath: ProcessInfo.processInfo.environment["HOLDUP_BIN"]
+            ?? NSHomeDirectory() + "/.holdup/holdup")
         process.arguments = ["--json"]
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = pipe
@@ -242,7 +242,7 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
         process.terminationHandler = { [weak self] _ in self?.again() }
         buffer.removeAll()
         source = process
-        do { try process.run() } catch { NSLog("cannot start ramq: %@", error.localizedDescription); again() }
+        do { try process.run() } catch { NSLog("cannot start holdup: %@", error.localizedDescription); again() }
     }
 
     private func again() {
@@ -259,7 +259,7 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
                 lastData = Date()
                 show(snapshot)
                 notify(snapshot)
-            } catch { NSLog("cannot read a line from ramq: %@", String(describing: error)) }
+            } catch { NSLog("cannot read a line from holdup: %@", String(describing: error)) }
         }
     }
 
@@ -278,7 +278,7 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
             button.imagePosition = .imageOnly
             button.image = pill(title, state: state)
         }
-        button.setAccessibilityLabel("RAM Queue, available " + title)
+        button.setAccessibilityLabel("Holdup, available " + title)
         button.toolTip = "Available memory and the queue of heavy commands"
     }
 
@@ -287,8 +287,8 @@ final class App: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelega
             guard told.insert(event.id).inserted else { continue }
             let content = UNMutableNotificationContent()
             if event.kind == "server" {
-                content.title = "Dev server stopped: \(event.repo)"
-                content.body = "Memory was critically low. \(event.note). Start it again when you need it."
+                content.title = "\(event.name) stopped: \(event.repo)"
+                content.body = "Memory was low. \(event.note). Start it again when you need it."
             } else {
                 content.title = "\(event.name) did not run: \(event.repo)"
                 content.body = "\(event.note) and there was not enough memory."

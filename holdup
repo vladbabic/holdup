@@ -1,18 +1,18 @@
 #!/usr/bin/python3 -I
 """One memory queue for the heavy dev commands of this Mac: type-checks, tests, lint and builds.
 
-  ramq <command> [args]        wait until the command fits in memory, then run it
-  ramq --status                show what runs, what waits and how much memory is available
-  ramq --watch                 the same as a live view, until Ctrl-C
-  ramq --log [n]               show the last n finished commands
-  ramq --connect claude        send the heavy commands of Claude Code through the queue
-  ramq --connect codex         the same for Codex
-  ramq --disconnect claude     undo it (or codex)
+  holdup <command> [args]        wait until the command fits in memory, then run it
+  holdup --status                show what runs, what waits and how much memory is available
+  holdup --watch                 the same as a live view, until Ctrl-C
+  holdup --log [n]               show the last n finished commands
+  holdup --connect claude        send the heavy commands of Claude Code through the queue
+  holdup --connect codex         the same for Codex
+  holdup --disconnect claude     undo it (or codex)
 
 Used by the other parts:
-  ramq --json                  one line of JSON every second, for the menu bar app
-  ramq --guard                 watch the memory and stop a dev server when it runs critically low
-  ramq --hook claude|codex     the PreToolUse hook that --connect adds
+  holdup --json                  one line of JSON every second, for the menu bar app
+  holdup --guard                 watch the memory and stop a dev server when it runs critically low
+  holdup --hook claude|codex     the PreToolUse hook that --connect adds
 
 How it decides:
 - Commands start in the order they came. One starts when the expected memory of everything
@@ -20,11 +20,13 @@ How it decides:
 - The expected memory is the highest of the last runs of the same command in the same repo.
 - While a command runs, its memory is measured every second. If the Mac runs critically low,
   the newest queued command is stopped, so the Mac keeps working.
-- Dev servers are not queued. If you install the guard, it stops the dev server that uses the most
-  when memory stays critically low for guard_after_s. It stops nothing else.
+- When a heavy command ends, the processes that it left behind are stopped.
+- Dev servers are not queued. If you install the guard, it stops dev servers and iOS simulators that nobody
+  uses when memory is low or a command waits for it. When memory stays critically low for guard_after_s and
+  nothing is unused, it stops the dev server that uses the most. It stops nothing else.
 
 Settings are optional: a JSON object in config.json next to this file, such as {"budget_gb": 12}.
-An environment variable such as RAMQ_BUDGET_GB wins over the file.
+An environment variable such as HOLDUP_BUDGET_GB wins over the file.
 """
 import ctypes
 import errno
@@ -32,6 +34,7 @@ import fcntl
 import glob
 import json
 import os
+import plistlib
 import re
 import shlex
 import shutil
@@ -43,7 +46,7 @@ import time
 
 GB = 2 ** 30
 HOME = os.path.dirname(os.path.realpath(__file__))
-SELF = os.path.join(HOME, "ramq")
+SELF = os.path.join(HOME, "holdup")
 _libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
 
 
@@ -67,7 +70,7 @@ _config = read_json(os.path.join(HOME, "config.json"), {})
 
 
 def _num(name, default):
-    for value in (os.environ.get("RAMQ_" + name.upper()), _config.get(name) if isinstance(_config, dict) else None):
+    for value in (os.environ.get("HOLDUP_" + name.upper()), _config.get(name) if isinstance(_config, dict) else None):
         try:
             return float(value)
         except (TypeError, ValueError):
@@ -86,13 +89,20 @@ MAX_WAIT_S = _num("max_wait_s", 25 * 60)  # then give up with exit code 75
 GUARD_AFTER_S = _num("guard_after_s", 10)  # the queue reacts after 2 s, so it goes first
 GUARD_PAUSE_S = _num("guard_pause_s", 20)  # between two stopped dev servers
 GUARD_MIN_GB = _num("guard_min_gb", 2)  # stopping a smaller dev server would not help
+LOW_GB = _num("low_gb", TOTAL_GB * 0.1)  # below this, the guard stops dev servers that nobody uses
+IDLE_S = _num("idle_s", 15 * 60)  # a dev server that did nothing for this long is not used
+IDLE_CPU = 0.005  # nothing means less than this part of one core. A forgotten Next.js server used 0.0001
+SIMULATOR_IDLE_S = _num("simulator_idle_s", 30 * 60)  # the same for an iOS simulator, which is slower to start again
+SIMULATOR_CPU = _num("simulator_cpu", 0.15)  # two unused ones took 0.01 to 0.08 of one core
+SIMCTL = os.environ.get("HOLDUP_SIMCTL") or "/Library/Developer/PrivateFrameworks/CoreSimulator.framework/Resources/bin/simctl"
+LEFTOVER_GB = _num("leftover_gb", 0.1)  # less than this is not worth stopping after a command
 VITEST_WORKERS = "%d" % _num("vitest_workers", max(2, (os.cpu_count() or 4) // 2))
 CLAUDE_TIMEOUT_MS = 30 * 60 * 1000  # wait and run time together
 EXIT_NO_MEMORY = 75
 GAVE_UP = "it waited too long and never ran"
 
 # In /tmp, because the Codex sandbox may write there and not in the home folder.
-STATE = os.environ.get("RAMQ_STATE") or "/private/tmp/ram-queue-%d" % os.getuid()
+STATE = os.environ.get("HOLDUP_STATE") or "/private/tmp/holdup-%d" % os.getuid()
 
 # Expected memory in GB before a command has a history.
 DEFAULT_GB = {
@@ -345,7 +355,7 @@ def classify(w):
     if not w:
         return None
     name, a = os.path.basename(w[0]), w[1:]
-    if name == "ramq":
+    if name == "holdup":
         return None
     if name in SHELLS:
         for k, x in enumerate(a):
@@ -405,11 +415,11 @@ def rewrite(command, prefix):
 
 
 def without_queue(command):
-    """The command without the `ramq` that rewrite puts in front of its parts."""
+    """The command without the `holdup` that rewrite puts in front of its parts."""
     cuts = set()
     for words in map(strip_keywords, simple_commands(command)):
         i = program_at(words)
-        if i + 1 < len(words) and os.path.basename(words[i].text) == "ramq" and not words[i + 1].text.startswith("-"):
+        if i + 1 < len(words) and os.path.basename(words[i].text) == "holdup" and not words[i + 1].text.startswith("-"):
             cuts.add((words[i].start, words[i + 1].start))
     for start, end in sorted(cuts, reverse=True):
         command = command[:start] + command[end:]
@@ -419,7 +429,7 @@ def without_queue(command):
 # --------------------------------------------------------------------------- memory
 
 def available_gb():
-    fake = os.environ.get("RAMQ_FAKE_AVAILABLE")  # tests: a file that holds the number
+    fake = os.environ.get("HOLDUP_FAKE_AVAILABLE")  # tests: a file that holds the number
     if fake:
         with open(fake) as f:
             return float(f.read())
@@ -435,7 +445,7 @@ def available_gb():
 
 
 def pressure_critical():
-    if os.environ.get("RAMQ_FAKE_AVAILABLE"):
+    if os.environ.get("HOLDUP_FAKE_AVAILABLE"):
         return False
     try:
         return (sysctl("kern.memorystatus_vm_pressure_level") >= 4
@@ -453,9 +463,29 @@ class _Usage(ctypes.Structure):  # rusage_info_v2
                 ("after", ctypes.c_uint64 * 10)]
 
 
-def footprint(pid):
+def usage(pid):
     u = _Usage()
-    return u.footprint if _libc.proc_pid_rusage(pid, 2, ctypes.byref(u)) == 0 else 0
+    return u if _libc.proc_pid_rusage(pid, 2, ctypes.byref(u)) == 0 else None
+
+
+def footprint(pid):
+    u = usage(pid)
+    return u.footprint if u else 0
+
+
+def born(pid):
+    """The start time of a process, or None. It tells whether a pid still belongs to the same process."""
+    u = usage(pid)
+    return u.after[0] if u else None
+
+
+_timebase = (ctypes.c_uint32 * 2)()
+_libc.mach_timebase_info(ctypes.byref(_timebase))
+
+
+def cpu_s(pid):
+    u = usage(pid)
+    return (u.before[0] + u.before[1]) * _timebase[0] / _timebase[1] / 1e9 if u else 0
 
 
 def tree(pid):
@@ -473,7 +503,7 @@ def tree(pid):
 
 def say(text):
     try:
-        sys.stderr.write("[ramq] %s\n" % text)
+        sys.stderr.write("[holdup] %s\n" % text)
         sys.stderr.flush()
     except OSError:
         pass
@@ -591,7 +621,7 @@ class Queue:
     def __exit__(self, *_):
         fcntl.flock(self.lock_fd, fcntl.LOCK_UN)
 
-    def record(self, data, exit_code, reason):
+    def record(self, data, exit_code, reason, freed=0):
         """Remember the peak for the next estimate, and add a log line. No arguments are stored."""
         now = time.time()
         with self:
@@ -603,7 +633,8 @@ class Queue:
                 write_json(path, h)
             self.log(label=data["label"], repo=os.path.basename(data["repo"]),
                      waited_s=round(data["started"] - data["since"]), ran_s=round(now - data["started"]),
-                     peak_gb=round(data["used_peak"], 1), exit=exit_code, stopped=reason)
+                     peak_gb=round(data["used_peak"], 1), exit=exit_code, stopped=reason,
+                     **({"freed_gb": round(freed, 1)} if freed else {}))
 
     @staticmethod
     def log(**entry):
@@ -616,16 +647,27 @@ class Queue:
             f.write(json.dumps(dict({"at": time.strftime("%Y-%m-%d %H:%M:%S")}, **entry)) + "\n")
 
 
+def committed_gb(running):
+    return sum(max(t["need"], t["used"]) for t in running)
+
+
+def room_gb(running):
+    """The available memory without what the running commands will still take."""
+    return available_gb() - sum(max(0, t["need"] - t["used"]) for t in running)
+
+
+def missing_gb(need, running):
+    """How much memory must become available before this command may start. 0 when there is enough."""
+    return max(0, need + (RESERVE_GB if running else -ALONE_GB) - room_gb(running))
+
+
 def fits(need, running):
     """None when a command may start now, otherwise the reason to wait."""
-    committed = sum(max(t["need"], t["used"]) for t in running)
-    if running and committed + need > BUDGET_GB:
+    if running and committed_gb(running) + need > BUDGET_GB:
         return "%d running, %.0f of %.0f GB taken, this one needs about %.0f GB" % (
-            len(running), committed, BUDGET_GB, need)
-    still_growing = sum(max(0, t["need"] - t["used"]) for t in running)
-    free = available_gb() - still_growing
-    if free - need < (RESERVE_GB if running else -ALONE_GB):
-        return "%.0f GB of memory is available and this one needs about %.0f GB" % (max(free, 0), need)
+            len(running), committed_gb(running), BUDGET_GB, need)
+    if missing_gb(need, running):
+        return "%.0f GB of memory is available and this one needs about %.0f GB" % (max(room_gb(running), 0), need)
     return None
 
 
@@ -703,6 +745,32 @@ def stop_pids(pids, child=None):
             time.sleep(0.1)
 
 
+# These stay on purpose, because the next command uses them again.
+KEEPS_RUNNING = re.compile(r"daemon|watchman|sccache|\badb\b", re.I)
+
+
+def stop_leftovers(family):
+    """Stops what a finished command left behind, and returns how much memory that used in GB.
+    `family` maps the pid of every process that the command started to its start time."""
+    def left():
+        return [p for p, start in family.items() if born(p) == start]
+
+    def size(pids):
+        return sum(footprint(p) for p in pids) / GB
+
+    end = time.time() + 2  # most of them are just ending
+    while size(left()) >= LEFTOVER_GB and time.time() < end:
+        time.sleep(0.1)
+    rows = my_processes() if size(left()) >= LEFTOVER_GB else {}
+    pids = [p for p in left() if p in rows and not KEEPS_RUNNING.search(rows[p][1])]
+    used = size(pids)
+    if used < LEFTOVER_GB:
+        return 0
+    stop_pids(pids)
+    say("the command left %d process%s behind. Stopped, which freed %s." % (len(pids), "es" if len(pids) > 1 else "", gb(used)))
+    return used
+
+
 def lower_priority():
     """Keeps the desktop and remote access responsive while heavy commands use all cores."""
     try:
@@ -712,10 +780,10 @@ def lower_priority():
 
 
 def run(argv):
-    if os.environ.get("RAMQ_ACTIVE"):  # a queued command that starts another one
+    if os.environ.get("HOLDUP_ACTIVE"):  # a queued command that starts another one
         os.execvp(argv[0], argv)
     label = classify(argv) or os.path.basename(argv[0])
-    env = dict(os.environ, RAMQ_ACTIVE="1")
+    env = dict(os.environ, HOLDUP_ACTIVE="1")
     if label.startswith("vitest"):
         env.setdefault("VITEST_MAX_WORKERS", VITEST_WORKERS)
     queue = ticket = None
@@ -728,7 +796,7 @@ def run(argv):
 
     for s in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(s, lambda num, _: sys.exit(128 + num))
-    child, reason, code = None, None, 1
+    child, reason, code, family = None, None, 1, {}
     try:
         if not (wait_for_turn(queue, ticket) if ticket else wait_for_memory(expected(repo, label))):
             if ticket:
@@ -750,8 +818,10 @@ def run(argv):
                 pass
             except KeyboardInterrupt:
                 continue  # the child got the same Ctrl-C
-            used = sum(footprint(p) for p in tree(child.pid)) / GB
+            pids = tree(child.pid)
+            used = sum(footprint(p) for p in pids) / GB
             peak = max(peak, used)
+            family.update((p, born(p)) for p in pids[1:])
             if ticket:
                 ticket.data.update(used=round(used, 2), used_peak=peak)
                 ticket.save()
@@ -777,11 +847,12 @@ def run(argv):
     finally:
         if child and child.poll() is None:
             stop_tree(child)
+        freed = stop_leftovers(family) if classify(argv) else 0  # what you start through the queue yourself may stay
         if ticket:
             if child:
                 ticket.data.setdefault("used_peak", 0)
                 try:
-                    queue.record(ticket.data, code, reason)
+                    queue.record(ticket.data, code, reason, freed)
                 except OSError:
                     pass
             ticket.drop()
@@ -835,15 +906,47 @@ def folder_of(pid):
 
 def my_dev_servers():
     servers = find_dev_servers(my_processes())
-    only = os.environ.get("RAMQ_GUARD_ONLY")  # tests: touch only the children of this process
-    if only or os.environ.get("RAMQ_FAKE_AVAILABLE"):
+    only = os.environ.get("HOLDUP_GUARD_ONLY")  # tests: touch only the children of this process
+    if only or os.environ.get("HOLDUP_FAKE_AVAILABLE"):
         servers = [p for p in servers if p in tree(int(only or 0))[1:]]
     return servers
 
 
+def my_simulators():
+    """(pid, device id) of every booted iOS simulator. The devices of a running Xcode test live in another folder."""
+    found = []
+    for pid, (_, command) in my_processes().items():
+        m = re.match(r"launchd_sim .*/CoreSimulator/Devices/([0-9A-F-]{36})/", command)
+        if m:
+            found.append((pid, m.group(1)))
+    only = os.environ.get("HOLDUP_GUARD_SIMULATOR")  # tests: touch only this one, and none when it is not set
+    if only or os.environ.get("HOLDUP_GUARD_ONLY") or os.environ.get("HOLDUP_FAKE_AVAILABLE"):
+        found = [s for s in found if s[1] == only]
+    return found
+
+
+def simulator_name(device):
+    try:
+        with open(os.path.expanduser("~/Library/Developer/CoreSimulator/Devices/%s/device.plist" % device), "rb") as f:
+            return plistlib.load(f)["name"]
+    except (OSError, ValueError, KeyError):
+        return "iOS simulator"
+
+
+def shut_down_simulator(device):
+    try:
+        return subprocess.run([SIMCTL, "shutdown", device], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              timeout=30).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def tree_gb(pid):
+    return sum(footprint(p) for p in tree(pid)) / GB
+
+
 def stop_biggest_dev_server():
-    sized = [(sum(footprint(p) for p in tree(pid)) / GB, pid) for pid in my_dev_servers()]
-    used, pid = max(sized, default=(0, 0))
+    used, pid = max(((tree_gb(pid), pid) for pid in my_dev_servers()), default=(0, 0))
     if used < GUARD_MIN_GB:
         return None
     folder, free = folder_of(pid), available_gb()
@@ -852,11 +955,83 @@ def stop_biggest_dev_server():
             "stopped": "only %.1f GB of memory was left on the Mac" % free}
 
 
-def beat(stop_at=None):
-    """The guard's sign of life. The views read from it when a dev server is about to be stopped."""
+class Unused:
+    """Since when each dev server and each iOS simulator does nothing, judged by the processor time of its
+    processes. It counts as used when the guard sees it for the first time."""
+
+    def __init__(self):
+        self.seen, self.looked = {}, 0
+
+    def look(self, now):
+        before, self.seen, passed = self.seen, {}, now - self.looked
+        simulators = my_simulators()
+        rows = my_processes() if simulators else {}
+        for pid, device in [(pid, None) for pid in my_dev_servers()] + simulators:
+            start, cpu, since = born(pid), {p: cpu_s(p) for p in tree(pid)}, now
+            old = before.get(pid)
+            if old and old["start"] == start:
+                spent = {p: max(0, s - old["cpu"].get(p, 0)) for p, s in cpu.items()}
+                if device:  # iOS itself is never quite still, so the apps that were installed on it count separately
+                    apps = sum(s for p, s in spent.items() if "/Bundle/Application/" in rows.get(p, (0, ""))[1])
+                    used = apps > IDLE_CPU * passed or sum(spent.values()) > SIMULATOR_CPU * passed
+                else:
+                    used = sum(spent.values()) > IDLE_CPU * passed
+                since = now if used else old["since"]
+            self.seen[pid] = {"start": start, "cpu": cpu, "since": since, "device": device}
+        self.looked = now
+
+    def big(self, now):
+        """(memory in GB, pid) of what nobody uses and is worth stopping, the biggest first."""
+        sized = [(tree_gb(pid), pid) for pid, s in self.seen.items()
+                 if now - s["since"] >= (SIMULATOR_IDLE_S if s["device"] else IDLE_S)]
+        return sorted((s for s in sized if s[0] >= GUARD_MIN_GB), reverse=True)
+
+    def next(self, now):
+        """What stop_one would stop, for the views."""
+        for used, pid in self.big(now)[:1]:
+            device = self.seen[pid]["device"]
+            return {"name": "Simulator" if device else "Dev server", "gb": used,
+                    "repo": simulator_name(device) if device else os.path.basename(folder_of(pid))}
+        return None
+
+    def stop_one(self, now, missing=None):
+        """Stops the biggest one. `missing` is what a waiting command needs: without a chance to reach it, stopping
+        something would help nobody. None means that memory is low, and then every GB helps."""
+        self.look(now)
+        found = self.big(now)
+        if missing is not None and sum(used for used, _ in found) < missing:
+            return None
+        for used, pid in found:
+            this = self.seen[pid]
+            idle, device = now - this["since"], this["device"]
+            name = simulator_name(device) if device else folder_of(pid)
+            if not device:
+                stop_pids(tree(pid))
+            elif not shut_down_simulator(device):
+                this["since"] = now  # do not try again right away
+                continue
+            return {"label": "simulator" if device else "dev server", "repo": name, "peak_gb": round(used, 1),
+                    "stopped": "%s and nobody used it for %s" % (
+                        "memory was low" if missing is None else "a command waited for memory", duration(idle)),
+                    "idle_s": round(idle)}
+        return None
+
+
+def queue_is_missing_gb():
+    """How much memory the first waiting command is missing, or 0 when it waits for something else."""
+    rows = [d for _, d in tickets(clean=False)] if state_is_ours() else []
+    running = [d for d in rows if d.get("state") == "running"]
+    need = next((d["need"] for d in rows if d.get("state") == "waiting"), None)
+    if need is None or (running and committed_gb(running) + need > BUDGET_GB):
+        return 0
+    return missing_gb(need, running)
+
+
+def beat(stop_at=None, target=None):
+    """The guard's sign of life. The views read from it when something is about to be stopped, and what."""
     try:
         os.close(open_state())
-        write_json(os.path.join(STATE, "guard"), {"pid": os.getpid(), "stop_at": stop_at})
+        write_json(os.path.join(STATE, "guard"), {"pid": os.getpid(), "stop_at": stop_at, "target": target})
     except OSError as e:  # such as a full disk: the guard must still do its work
         say("cannot write the sign of life: %s" % e)
 
@@ -864,8 +1039,9 @@ def beat(stop_at=None):
 def guard():
     seen = ["pid %d in %s" % (pid, folder_of(pid)) for pid in find_dev_servers(my_processes())]
     say("%s the guard started. Dev servers now: %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), ", ".join(seen) or "none"))
-    low_since = None
-    last_beat = stopped = 0
+    low_since = short_since = None
+    last_beat = stopped = tried = 0
+    unused = Unused()
     while True:
         time.sleep(1)
         now = time.time()
@@ -873,16 +1049,28 @@ def guard():
             critical = memory_critical()
             if now - last_beat > 10 or critical != bool(low_since):
                 low_since = now if critical and not low_since else low_since if critical else None
-                beat(max(low_since + GUARD_AFTER_S, stopped + GUARD_PAUSE_S) if critical else None)
+                beat(*(max(low_since + GUARD_AFTER_S, stopped + GUARD_PAUSE_S), unused.next(now)) if critical else ())
                 last_beat = now
-            if not critical or now - low_since < GUARD_AFTER_S or now - stopped < GUARD_PAUSE_S:
+            if now - unused.looked > min(30, IDLE_S / 4, SIMULATOR_IDLE_S / 4):
+                unused.look(now)
+            low = available_gb() < LOW_GB
+            missing = 0 if low else queue_is_missing_gb()
+            short_since = (short_since or now) if low or missing else None
+            if now - stopped < GUARD_PAUSE_S:
                 continue
-            entry = stop_biggest_dev_server()
-            stopped = time.time()
-            last_beat = 0
+            if critical and now - low_since >= GUARD_AFTER_S:
+                entry = unused.stop_one(now) or stop_biggest_dev_server()
+                stopped = time.time()
+                last_beat = 0
+            elif short_since and now - short_since >= GUARD_AFTER_S and now - tried >= 5:
+                entry = unused.stop_one(now, None if low else missing)
+                tried = time.time()
+                stopped = tried if entry else stopped
+            else:
+                continue
             if entry:
-                say("%s stopped the dev server in %s, which used %.1f GB: %s." % (
-                    time.strftime("%Y-%m-%d %H:%M:%S"), entry["repo"], entry["peak_gb"], entry["stopped"]))
+                say("%s stopped the %s %s, which used %.1f GB: %s." % (
+                    time.strftime("%Y-%m-%d %H:%M:%S"), entry["label"], entry["repo"], entry["peak_gb"], entry["stopped"]))
                 Queue.log(**entry)
         except (OSError, ValueError) as e:
             say("the guard goes on after an error: %s" % e)
@@ -927,7 +1115,7 @@ def has_rule(command, cwd):
     for rule in map(plain, permission_rules(cwd)):
         rule = rule[:-2] + " *" if rule.endswith(":*") else rule
         if rule.startswith("*"):
-            continue  # it also matches with `ramq` in front
+            continue  # it also matches with `holdup` in front
         rest = rule.endswith(" *")
         pattern = ".*".join(map(re.escape, (rule[:-2] if rest else rule).split("*"))) + ("( .*)?" if rest else "")
         if any(re.fullmatch(pattern, part, re.S) for part in parts):
@@ -946,7 +1134,7 @@ def hook(client):
         return 0
     changed, bare = rewrite(command, SELF), without_queue(command)
     if client == "claude" and has_rule(bare, call.get("cwd")):
-        changed = bare  # Claude Code checks its rules against what the hook returns, and `ramq` in front hides the command
+        changed = bare  # Claude Code checks its rules against what the hook returns, and `holdup` in front hides the command
     if changed == command:
         return 0
     out = {"hookEventName": "PreToolUse"}
@@ -1003,7 +1191,7 @@ def connect(client, on=True):
         kept.append({"matcher": "Bash" if client == "claude" else "^Bash$", "hooks": [hook]})
         if client == "claude" and not waits:
             env["BASH_MAX_TIMEOUT_MS"] = str(CLAUDE_TIMEOUT_MS)
-    elif waits == str(CLAUDE_TIMEOUT_MS):
+    elif waits == str(CLAUDE_TIMEOUT_MS) and len(kept) < len(entries):
         del env["BASH_MAX_TIMEOUT_MS"]
     data["hooks"]["PreToolUse"] = kept
     if not kept:
@@ -1011,7 +1199,7 @@ def connect(client, on=True):
     for key in ("hooks", "env"):
         if key in data and not data[key]:
             del data[key]
-    backup = path + ".before-ram-queue"
+    backup = path + ".before-holdup"
     if data == json.loads(old or "{}"):
         print("%s is already %s. Nothing was changed." % (path, "connected" if on else "disconnected"))
         if old and not on and os.path.lexists(backup):
@@ -1052,7 +1240,8 @@ def status():
 # --------------------------------------------------------------------------- views for people
 
 NAMES = {"tsc": "Type-check", "eslint": "Lint", "vitest": "Tests", "playwright": "Playwright tests",
-         "build": "Build", "next": "Next build", "dev": "Dev server", "xcodebuild": "Xcode build", "swift": "Swift build",
+         "build": "Build", "next": "Next build", "dev": "Dev server", "simulator": "Simulator",
+         "xcodebuild": "Xcode build", "swift": "Swift build",
          "cargo": "Cargo build"}
 
 
@@ -1132,15 +1321,17 @@ class Views:
         recent = []
         for e in log[-6:][::-1]:
             at = time.mktime(time.strptime(e["at"], "%Y-%m-%d %H:%M:%S"))
-            kind = ("server" if e["label"] == "dev server" else "gave_up" if e["stopped"] == GAVE_UP else
+            kind = ("server" if e["label"] in ("dev server", "simulator") else "gave_up" if e["stopped"] == GAVE_UP else
                     "stopped" if e["stopped"] else "ok" if e["exit"] == 0 else "error")
             recent.append({
                 "id": "%s %s %s" % (e["at"], e["label"], e["repo"]), "at": at, "kind": kind,
                 "name": display_name(e["label"]), "repo": os.path.basename(e["repo"]), "ago": duration(now - at) + " ago",
-                "note": {"server": "Stopped, it used %s" % gb(e["peak_gb"]),
+                "note": {"server": ("Nobody used it for %s, it used %s" % (duration(e["idle_s"]), gb(e["peak_gb"])) if "idle_s" in e
+                                    else "Stopped, it used %s" % gb(e["peak_gb"])),
                          "gave_up": "Did not run, it waited for %s" % duration(e.get("waited_s", 0)),
                          "stopped": "Stopped because of memory", "ok": "Took %s" % duration(e.get("ran_s", 0)),
-                         "error": "Took %s, ended with an error" % duration(e.get("ran_s", 0))}[kind]})
+                         "error": "Took %s, ended with an error" % duration(e.get("ran_s", 0))}[kind]
+                + (". Freed %s that it left behind" % gb(e["freed_gb"]) if e.get("freed_gb") else "")})
         free, servers = available_gb(), self.dev_servers(now)
         used = max(0, self.total - free)
         # A footprint also counts memory in swap, so the parts can add up to more than what is in use.
@@ -1153,8 +1344,9 @@ class Views:
         critical = memory_critical()
         warning = None
         if critical:
-            target = servers[0] if servers and servers[0]["gb"] >= GUARD_MIN_GB else None
-            warning = {"name": "Dev server" if target else "Memory is critically low", "repo": target["repo"] if target else "",
+            target = beat_data.get("target") if stop_at else None
+            target = target or (dict(servers[0], name="Dev server") if servers and servers[0]["gb"] >= GUARD_MIN_GB else None)
+            warning = {"name": target["name"] if target else "Memory is critically low", "repo": target["repo"] if target else "",
                        "note": "It uses " + gb(target["gb"]) if target else "No big dev server to stop",
                        "place": "stops in " + duration(stop_at - now) if target and stop_at and stop_at > now else
                        "stopping" if target and on else ""}

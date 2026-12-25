@@ -1,10 +1,10 @@
 #!/bin/bash
-# Installs RAM Queue for the current user. Run it again to update.
-#   ./install.sh            the queue in ~/.ram-queue and the menu bar app in /Applications
-#   ./install.sh --guard    also the guard, which stops the biggest dev server when memory runs critically low
+# Installs Holdup for the current user. Run it again to update.
+#   ./install.sh            the queue in ~/.holdup and the menu bar app in /Applications
+#   ./install.sh --guard    also the guard, which stops dev servers and simulators when memory runs low
 set -euo pipefail
 cd "$(dirname "$0")"
-to="$HOME/.ram-queue"
+to="$HOME/.holdup"
 apps="${APPS_DIR:-/Applications}"
 agents="$HOME/Library/LaunchAgents"
 
@@ -15,12 +15,12 @@ for option in "$@"; do
     *) echo "Unknown option: $option" >&2; exit 2 ;;
   esac
 done
-[ "$(uname)" = Darwin ] || { echo "RAM Queue works only on a Mac." >&2; exit 1; }
+[ "$(uname)" = Darwin ] || { echo "Holdup works only on a Mac." >&2; exit 1; }
 xcrun --find swiftc >/dev/null 2>&1 || { echo "Install Apple's command line tools first: xcode-select --install" >&2; exit 1; }
 
 # start <name> <restart rule> <program> [arguments]: writes a launch agent and starts it
 start() {
-  local label="com.vladbabic.ram-queue.$1" keep="$2"
+  local label="com.vladbabic.holdup.$1" keep="$2"
   local file="$agents/$label.plist"
   shift 2
   mkdir -p "$agents" "$HOME/Library/Logs"
@@ -44,15 +44,15 @@ start() {
 }
 
 mkdir -p "$to"
-cp ramq "$to/ramq.new"
-chmod 755 "$to/ramq.new"
-mv "$to/ramq.new" "$to/ramq"
+cp holdup "$to/holdup.new"
+chmod 755 "$to/holdup.new"
+mv "$to/holdup.new" "$to/holdup"
 echo "Building the menu bar app..."
 menu/build.sh "$apps" >/dev/null
 # After "Quit" the app stays closed until the next login. After a crash it starts again.
-start menu '{"SuccessfulExit": false}' "$apps/RAM Queue.app/Contents/MacOS/RAMQueue"
-[ "$guard" = no ] || start guard '{"SuccessfulExit": false}' "$to/ramq" --guard
+start menu '{"SuccessfulExit": false}' "$apps/Holdup.app/Contents/MacOS/Holdup"
+[ "$guard" = no ] || start guard '{"SuccessfulExit": false}' "$to/holdup" --guard
 
 echo "Installed. Now choose which agent uses the queue:"
-echo "  ~/.ram-queue/ramq --connect claude"
-echo "  ~/.ram-queue/ramq --connect codex"
+echo "  ~/.holdup/holdup --connect claude"
+echo "  ~/.holdup/holdup --connect codex"
