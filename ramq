@@ -29,6 +29,7 @@ An environment variable such as RAMQ_BUDGET_GB wins over the file.
 import ctypes
 import errno
 import fcntl
+import glob
 import json
 import os
 import re
@@ -380,6 +381,14 @@ def strip_keywords(words):
     return words[i:]
 
 
+def program_at(words):
+    """Index of the program in a simple command, after parts such as A=1 and exec."""
+    i = 0
+    while i < len(words) and (ASSIGN.match(words[i].text) or words[i].text in ("exec", "command", "builtin", "noglob")):
+        i += 1
+    return i
+
+
 def rewrite(command, prefix):
     """The command with `prefix` in front of every heavy part. Unchanged when nothing is heavy."""
     spots = []
@@ -389,12 +398,21 @@ def rewrite(command, prefix):
             continue
         if not classify([w.text for w in words]):
             continue
-        i = 0
-        while ASSIGN.match(words[i].text) or words[i].text in ("exec", "command", "builtin", "noglob"):
-            i += 1
-        spots.append(words[i].start)
+        spots.append(words[program_at(words)].start)
     for at in sorted(set(spots), reverse=True):
         command = command[:at] + prefix + " " + command[at:]
+    return command
+
+
+def without_queue(command):
+    """The command without the `ramq` that rewrite puts in front of its parts."""
+    cuts = set()
+    for words in map(strip_keywords, simple_commands(command)):
+        i = program_at(words)
+        if i + 1 < len(words) and os.path.basename(words[i].text) == "ramq" and not words[i + 1].text.startswith("-"):
+            cuts.add((words[i].start, words[i + 1].start))
+    for start, end in sorted(cuts, reverse=True):
+        command = command[:start] + command[end:]
     return command
 
 
@@ -477,13 +495,21 @@ def repo_of(path):
         d = os.path.dirname(d)
 
 
+def state_is_ours():
+    """False without a state folder, and when another user of this Mac made it: /private/tmp is open to everyone."""
+    try:
+        st = os.lstat(STATE)
+    except OSError:
+        return False
+    return stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid()
+
+
 def open_state():
     try:
         os.mkdir(STATE, 0o700)
     except FileExistsError:
         pass
-    st = os.lstat(STATE)
-    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+    if not state_is_ours():
         raise PermissionError(errno.EPERM, "not our folder", STATE)
     return os.open(os.path.join(STATE, "lock"), os.O_RDWR | os.O_CREAT, 0o600)
 
@@ -581,6 +607,8 @@ class Queue:
 
     @staticmethod
     def log(**entry):
+        if not state_is_ours():
+            return
         log = os.path.join(STATE, "log.jsonl")
         if os.path.exists(log) and os.path.getsize(log) > 500_000:
             os.replace(log, log + ".old")
@@ -862,12 +890,50 @@ def guard():
 
 def guard_is_on():
     try:
-        return time.time() - os.path.getmtime(os.path.join(STATE, "guard")) < 40
+        return state_is_ours() and time.time() - os.path.getmtime(os.path.join(STATE, "guard")) < 40
     except OSError:
         return False
 
 
 # --------------------------------------------------------------------------- hooks and status
+
+def permission_rules(cwd):
+    """The text inside every Bash(...) deny and ask rule in the settings files of Claude Code."""
+    managed = "/Library/Application Support/ClaudeCode/managed-settings"
+    files = [managed + ".json"] + glob.glob(managed + ".d/*.json")
+    folders = {os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")}
+    for d in (os.environ.get("CLAUDE_PROJECT_DIR"), cwd):
+        if d:
+            folders |= {os.path.join(d, ".claude"), os.path.join(repo_of(d), ".claude")}
+    files += [os.path.join(d, name) for d in folders for name in ("settings.json", "settings.local.json")]
+    for path in files:
+        data = read_json(path, {})
+        permissions = data.get("permissions") if isinstance(data, dict) else None
+        for kind in ("deny", "ask") if isinstance(permissions, dict) else ():
+            rules = permissions.get(kind)
+            for rule in rules if isinstance(rules, list) else ():
+                m = re.fullmatch(r"\s*Bash\((.+)\)\s*", str(rule), re.S)
+                if m:
+                    yield m.group(1)
+
+
+def has_rule(command, cwd):
+    """True when a deny or ask rule is about a part of this command. In doubt it says yes, because Claude Code
+    then checks the command itself."""
+    def plain(text):
+        return re.sub(r"\s+", " ", re.sub(r"['\"\\]", "", text)).strip()
+
+    parts = {plain(" ".join(w.text for w in words[k:])) for words in simple_commands(command) for k in range(len(words))}
+    for rule in map(plain, permission_rules(cwd)):
+        rule = rule[:-2] + " *" if rule.endswith(":*") else rule
+        if rule.startswith("*"):
+            continue  # it also matches with `ramq` in front
+        rest = rule.endswith(" *")
+        pattern = ".*".join(map(re.escape, (rule[:-2] if rest else rule).split("*"))) + ("( .*)?" if rest else "")
+        if any(re.fullmatch(pattern, part, re.S) for part in parts):
+            return True
+    return False
+
 
 def hook(client):
     raw = sys.stdin.read()
@@ -878,7 +944,9 @@ def hook(client):
     command = given.get("command")
     if call.get("tool_name") != "Bash" or not isinstance(command, str):
         return 0
-    changed = rewrite(command, SELF)
+    changed, bare = rewrite(command, SELF), without_queue(command)
+    if client == "claude" and has_rule(bare, call.get("cwd")):
+        changed = bare  # Claude Code checks its rules against what the hook returns, and `ramq` in front hides the command
     if changed == command:
         return 0
     out = {"hookEventName": "PreToolUse"}
@@ -888,10 +956,18 @@ def hook(client):
             "This Mac runs heavy commands through one memory queue. Run this instead, and let it wait:\n" + changed)
     else:
         out["updatedInput"] = dict(given, command=changed)
-        if not given.get("run_in_background"):
+        if changed != bare and not given.get("run_in_background"):
             out["updatedInput"]["timeout"] = CLAUDE_TIMEOUT_MS
     print(json.dumps({"hookSpecificOutput": out}))
     return 0
+
+
+def write_private(path, text):
+    """Writes a new file that only this user can read, from its first byte: settings can hold API keys."""
+    if os.path.lexists(path):
+        os.unlink(path)
+    with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
+        f.write(text)
 
 
 def is_ours(entry):
@@ -935,19 +1011,21 @@ def connect(client, on=True):
     for key in ("hooks", "env"):
         if key in data and not data[key]:
             del data[key]
+    backup = path + ".before-ram-queue"
     if data == json.loads(old or "{}"):
         print("%s is already %s. Nothing was changed." % (path, "connected" if on else "disconnected"))
+        if old and not on and os.path.lexists(backup):
+            os.unlink(backup)
         return 0
     os.makedirs(os.path.dirname(path), exist_ok=True)
     if old and on:
-        with open(path + ".before-ram-queue", "w") as f:
-            f.write(old)
-        shutil.copymode(path, path + ".before-ram-queue")
-    with open(path + ".new", "w") as f:
-        f.write(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+        write_private(backup, old)
+    write_private(path + ".new", json.dumps(data, indent=2, ensure_ascii=False) + "\n")
     if old:
         shutil.copymode(path, path + ".new")
     os.replace(path + ".new", path)
+    if not on and os.path.lexists(backup):
+        os.unlink(backup)  # it can hold API keys, so it must not stay behind
     print("%s %s" % ("Added the hook to" if on else "Took the hook out of", path))
     if on and client == "codex":
         print("Now open Codex, type /hooks and approve it. Codex skips the hook until you do.")
@@ -961,7 +1039,7 @@ def connect(client, on=True):
 def status():
     print("Available memory: %.1f of %.0f GB" % (available_gb(), TOTAL_GB))
     print("The dev server guard is %s." % ("on" if guard_is_on() else "off"))
-    rows = tickets(clean=False) if os.path.isdir(STATE) else []
+    rows = tickets(clean=False) if state_is_ours() else []
     for _, d in rows:
         since = time.time() - d.get("started", d["since"])
         print("%-8s %-20s %-18s %4d s   %.1f GB now, about %.1f GB expected   pid %d" % (
@@ -1008,6 +1086,8 @@ class Views:
         self.servers_at, self.servers = 0, []
 
     def read_log(self):
+        if not state_is_ours():
+            return []
         path = os.path.join(STATE, "log.jsonl")
         try:
             seen = os.stat(path).st_mtime_ns
@@ -1035,7 +1115,7 @@ class Views:
     def snapshot(self):
         now = time.time()
         log = self.read_log()
-        rows = [d for _, d in (tickets(clean=False) if os.path.isdir(STATE) else []) if d]
+        rows = [d for _, d in (tickets(clean=False) if state_is_ours() else []) if d]
         running, waiting = [], []
         for d in rows:
             repo = os.path.basename(d["repo"])
@@ -1191,6 +1271,8 @@ def main(argv):
         return status()
     if argv[0] == "--log":
         try:
+            if not state_is_ours():
+                raise FileNotFoundError(STATE)
             with open(os.path.join(STATE, "log.jsonl")) as f:
                 sys.stdout.writelines(f.readlines()[-int(argv[1]) if len(argv) > 1 else -20:])
         except OSError:

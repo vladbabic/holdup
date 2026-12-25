@@ -36,7 +36,15 @@ Then connect the agent you use:
 - **Claude Code:** this adds a hook to `~/.claude/settings.json` and raises the longest allowed command time to 30 minutes, so that a command can wait. Restart the sessions that are open.
 - **Codex:** this adds a hook to `~/.codex/hooks.json`. Open Codex, type `/hooks` and approve it. Codex skips the hook until you do.
 
-The old settings file is kept next to the new one, with the ending `.before-ram-queue`.
+The old settings file is kept next to the new one, with the ending `.before-ram-queue`. It can hold API keys, so only you can read it, and `--disconnect` and `./uninstall.sh` remove it.
+
+### Permission rules in Claude Code
+
+The hook turns `pnpm test` into `/Users/you/.ram-queue/ramq pnpm test`, and Claude Code checks your permission rules against that new command.
+
+- **Deny and ask rules keep working.** When a rule such as `Bash(pnpm test *)` is about a command, the hook leaves the command as it is, so Claude Code blocks it or asks you. If you then allow it, it runs outside the queue. The hook reads the rules in your settings files. It does not see rules from the command line or from your organization's server.
+- **Allow rules need the new command.** To stop the questions about tests, allow `Bash(/Users/you/.ram-queue/ramq pnpm test *)` with your own user name.
+- **Never allow `Bash(/Users/you/.ram-queue/ramq *)`.** `ramq` runs any command you give it, so that rule allows every command. The same goes for Codex.
 
 ## Use
 
@@ -93,7 +101,7 @@ RAM Queue sends nothing over the network. Its log holds the type of each command
 ./uninstall.sh
 ```
 
-This also takes the hooks out of Claude Code and Codex.
+This also takes the hooks out of Claude Code and Codex, and removes the copies of their old settings.
 
 ## Development
 

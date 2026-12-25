@@ -14,6 +14,7 @@ import tempfile
 import termios
 import time
 import unittest
+from unittest import mock
 
 RAMQ = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "ramq")
 sys.dont_write_bytecode = True
@@ -214,6 +215,40 @@ class Hooks(unittest.TestCase):
         self.assertIn(RAMQ + " npx tsc", out["permissionDecisionReason"])
         self.assertIsNone(self.call("codex", command=RAMQ + " npx tsc"))
 
+    def with_rules(self, rules, command, name="settings.json", client="claude"):
+        """The hook's answer in a project with these permission rules, and without any other settings."""
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "project", ".claude"))
+            with open(os.path.join(d, "project", ".claude", name), "w") as f:
+                json.dump({"permissions": rules}, f)
+            body = {"tool_name": "Bash", "tool_input": {"command": command}, "cwd": os.path.join(d, "project")}
+            env = dict(os.environ, CLAUDE_CONFIG_DIR=os.path.join(d, "none"))
+            env.pop("CLAUDE_PROJECT_DIR", None)
+            r = subprocess.run([RAMQ, "--hook", client], input=json.dumps(body).encode(), stdout=subprocess.PIPE, env=env)
+            self.assertEqual(r.returncode, 0)
+            return json.loads(r.stdout)["hookSpecificOutput"] if r.stdout else None
+
+    def test_leaves_a_command_with_a_rule_to_claude_code(self):
+        for rule, command in [("npx tsc *", "npx tsc --noEmit"), ("npx tsc *", "npx tsc"), ("npx tsc:*", "npx tsc -p a"),
+                              ("npx tsc", "npx tsc"), ("npx * --noEmit", "npx tsc --noEmit"), ("pnpm test*", "pnpm test:lib"),
+                              ("npx tsc *", "cd a && CI=1 timeout 60 npx  tsc -p b | tail"), ("npx tsc *", 'echo "$(npx tsc -b)"'),
+                              ("xcodebuild -scheme 'A B' *", 'xcodebuild -scheme "A B" build')]:
+            for kind in ("deny", "ask"):
+                with self.subTest((kind, rule, command)):
+                    self.assertIsNone(self.with_rules({kind: ["Bash(%s)" % rule]}, command))
+        self.assertIsNone(self.with_rules({"deny": ["Bash(npx tsc *)"]}, "npx tsc", name="settings.local.json"))
+
+    def test_a_rule_also_counts_when_the_agent_writes_ramq_itself(self):
+        out = self.with_rules({"deny": ["Bash(npx tsc *)"]}, "cd a && CI=1 %s npx tsc -b; ls" % RAMQ)
+        self.assertEqual(out["updatedInput"], {"command": "cd a && CI=1 npx tsc -b; ls"})
+
+    def test_queues_when_no_rule_is_about_the_command(self):
+        for rules in ({"deny": ["Bash(rm *)", "Bash(npx tsc)", "Read(./.env)", "Bash", 5]}, {"allow": ["Bash(npx tsc *)"]},
+                      {"ask": ["Bash(*)", "Bash(* --noEmit)"]}, {"deny": "Bash(npx tsc *)"}, {"deny": None}, [], None):
+            with self.subTest(rules):
+                out = self.with_rules(rules, "npx tsc --noEmit")
+                self.assertEqual(out["updatedInput"]["command"], RAMQ + " npx tsc --noEmit")
+
     def test_silent(self):
         self.assertIsNone(self.call("claude", command="git status"))
         self.assertIsNone(self.call("claude", command="echo build"))
@@ -251,6 +286,38 @@ class Connect(unittest.TestCase):
         self.assertEqual(self.read("settings.json.before-ram-queue"), self.OWN)
         self.assertEqual(self.ramq("--disconnect", "claude"), 0)
         self.assertEqual(self.read(), self.OWN)
+        self.assertEqual(os.listdir(self.dir.name), ["settings.json"])  # the copy can hold API keys
+
+    def test_the_copy_is_private(self):
+        self.write(json.dumps(self.OWN))
+        os.chmod(self.path, 0o644)
+        self.assertEqual(self.ramq("--connect", "claude"), 0)
+        self.assertEqual(os.stat(self.path + ".before-ram-queue").st_mode & 0o777, 0o600)
+        self.assertEqual(os.stat(self.path).st_mode & 0o777, 0o644)
+
+    def test_new_files_are_private_from_the_first_byte(self):
+        self.write(json.dumps(self.OWN))
+        os.chmod(self.path, 0o600)
+        with open(self.path + ".new", "w") as f:  # left behind by a run that was cut off
+            f.write("old")
+        modes = []
+        copymode = ramq.shutil.copymode
+
+        def spy(source, target):
+            modes.extend(os.stat(self.path + end).st_mode & 0o777 for end in (".new", ".before-ram-queue"))
+            copymode(source, target)
+
+        with mock.patch.dict(os.environ, CLAUDE_CONFIG_DIR=self.dir.name), mock.patch.object(ramq.shutil, "copymode", spy), \
+                mock.patch("builtins.print"):
+            self.assertEqual(ramq.connect("claude"), 0)
+        self.assertEqual(modes, [0o600, 0o600])
+
+    def test_disconnect_keeps_the_copy_when_the_settings_are_gone(self):
+        self.write(json.dumps(self.OWN))
+        self.assertEqual(self.ramq("--connect", "claude"), 0)
+        os.unlink(self.path)
+        self.assertEqual(self.ramq("--disconnect", "claude"), 0)
+        self.assertEqual(self.read("settings.json.before-ram-queue"), self.OWN)
 
     def test_the_added_command_works_in_a_shell(self):
         for client, name in (("claude", "settings.json"), ("codex", "hooks.json")):
@@ -528,6 +595,26 @@ class Running(unittest.TestCase):
         s = self.shot()
         self.assertEqual((s["state"], s["recent"][0]["kind"]), ("calm", "gave_up"))
         self.assertFalse(os.path.exists(os.path.join(self.dir.name, "state", "history.json")))  # no memory was measured
+
+    def test_ignores_a_state_folder_of_another_user(self):
+        self.job(0, 3)
+        self.start("exit 0").wait()
+        state = self.env["RAMQ_STATE"]
+        ramq.write_json(os.path.join(state, "guard"), {"pid": 1, "stop_at": None})
+        with mock.patch.object(ramq, "STATE", state):
+            mine = ramq.Views().snapshot()
+            self.assertEqual((len(mine["running"]), len(mine["recent"]), mine["guard"]), (1, 1, True))
+            with mock.patch.object(ramq.os, "getuid", return_value=os.getuid() + 1), mock.patch("builtins.print") as shown:
+                other = ramq.Views().snapshot()
+                self.assertEqual((other["running"], other["recent"], other["guard"]), ([], [], False))
+                self.assertEqual(ramq.main(["--log"]), 0)
+                self.assertEqual(ramq.main(["--status"]), 0)
+                size = os.path.getsize(os.path.join(state, "log.jsonl"))
+                ramq.Queue.log(label="x")
+                self.assertRaises(PermissionError, ramq.open_state)
+            self.assertEqual(os.path.getsize(os.path.join(state, "log.jsonl")), size)
+        self.assertIn(mock.call("Nothing has finished yet."), shown.mock_calls)
+        self.assertIn(mock.call("Nothing is running or waiting."), shown.mock_calls)
 
     def test_critical_memory_stops_the_newest_only(self):
         old = self.start("sleep 9")
