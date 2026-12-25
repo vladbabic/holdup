@@ -1,0 +1,303 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Holdup video</title>
+<style>html,body{margin:0;background:#000;overflow:hidden}canvas{display:block;width:100vw;height:56.25vw;max-height:100vh;max-width:177.78vh;margin:auto}</style>
+<canvas id="c" width="1920" height="1080"></canvas>
+<script>
+// A 30 second animation. renderFrame(t) draws the frame at t seconds, so
+// render.mjs can capture it frame by frame. Opened in a browser, it plays live.
+const W = 1920, H = 1080, DURATION = 30;
+const c = document.getElementById('c'), x = c.getContext('2d');
+const shot = new Image(); shot.src = '../docs/waiting.png';
+
+const clamp = (v, a = 0, b = 1) => Math.min(b, Math.max(a, v));
+const seg = (t, a, b) => clamp((t - a) / (b - a));
+const eo = p => 1 - Math.pow(1 - p, 3);
+const eio = p => p < .5 ? 4 * p * p * p : 1 - Math.pow(-2 * p + 2, 3) / 2;
+const lerp = (a, b, p) => a + (b - a) * p;
+const mix = (a, b, p) => [lerp(a[0], b[0], p), lerp(a[1], b[1], p), lerp(a[2], b[2], p)];
+const css = (c, a = 1) => `rgba(${c[0] | 0},${c[1] | 0},${c[2] | 0},${a})`;
+const rnd = i => { const s = Math.sin(i * 127.1 + 311.7) * 43758.5453; return s - Math.floor(s); };
+const F = (w, s) => `${w} ${s}px system-ui, -apple-system, "Helvetica Neue", sans-serif`;
+const M = (w, s) => `${w} ${s}px "SF Mono", Menlo, monospace`;
+
+const WHITE = [242, 242, 244], GRAY = [142, 142, 147], DIM = [99, 99, 104], EMPTY = [44, 44, 48];
+const BLUE = [76, 194, 255], PURPLE = [143, 150, 255], TEAL = [79, 224, 181], PINK = [255, 122, 184];
+const AMBER = [255, 179, 64], RED = [255, 69, 58], GREEN = [48, 209, 88];
+const PROCS = [
+  { name: 'Type-check', cmd: 'pnpm tsc --noEmit', gb: 10, color: BLUE },
+  { name: 'Tests', cmd: 'pnpm vitest run', gb: 5, color: PURPLE },
+  { name: 'Build', cmd: 'pnpm next build', gb: 8, color: TEAL },
+  { name: 'Lint', cmd: 'pnpm eslint .', gb: 4, color: PINK },
+];
+
+function text(s, X, Y, font, color, a = 1, align = 'left') {
+  if (a <= 0) return;
+  x.shadowBlur = 0; x.globalAlpha = clamp(a); x.font = font; x.fillStyle = css(color); x.textAlign = align;
+  x.fillText(s, X, Y); x.globalAlpha = 1;
+}
+function dot(X, Y, r, color, a = 1, glow = 0) {
+  if (a <= 0.01) return;
+  x.globalAlpha = clamp(a); x.fillStyle = css(color);
+  x.shadowColor = css(color); x.shadowBlur = glow;
+  x.beginPath(); x.arc(X, Y, r, 0, 6.2832); x.fill();
+  x.shadowBlur = 0; x.globalAlpha = 1;
+}
+function rr(X, Y, w, h, r, fill, stroke, a = 1, lw = 2) {
+  if (a <= 0) return;
+  x.globalAlpha = clamp(a); x.beginPath(); x.roundRect(X, Y, w, h, r);
+  if (fill) { x.fillStyle = fill; x.fill(); }
+  if (stroke) { x.strokeStyle = stroke; x.lineWidth = lw; x.stroke(); }
+  x.globalAlpha = 1;
+}
+function background() {
+  const g = x.createRadialGradient(W / 2, H / 2, 100, W / 2, H / 2, 1100);
+  g.addColorStop(0, '#111114'); g.addColorStop(1, '#060607');
+  x.globalAlpha = 1; x.shadowBlur = 0; x.fillStyle = g; x.fillRect(0, 0, W, H);
+}
+function fade(a) { if (a > 0) { x.globalAlpha = clamp(a); x.fillStyle = '#000'; x.fillRect(0, 0, W, H); x.globalAlpha = 1; } }
+function spinner(X, Y, r, t, a = 1) {
+  x.globalAlpha = a; x.strokeStyle = css(GRAY); x.lineWidth = 5; x.lineCap = 'round';
+  x.beginPath(); x.arc(X, Y, r, t * 6, t * 6 + 4.2); x.stroke(); x.globalAlpha = 1; x.lineCap = 'butt';
+}
+
+// The memory grid: 64 x 16 dots, 32 dots for each GB of a 32 GB Mac.
+const COLS = 64, ROWS = 16, P = 22, R = 7.5, GX = (W - COLS * P) / 2 + P / 2;
+const gp = (i, GY) => [GX + Math.floor(i / ROWS) * P, GY + (i % ROWS) * P];
+
+function logo(X, Y, s, a, glow = 18) {
+  for (let cx = 0; cx < 3; cx++) for (let r = 0; r < 5; r++) dot(X + cx * 30 * s, Y + r * 30 * s, 10 * s, AMBER, a, glow);
+}
+function header(free, right, GY, a, numColor = WHITE, rightColor = GRAY) {
+  x.font = F(600, 104);
+  const n = free.toFixed(1), w = x.measureText(n).width;
+  text(n, GX - R, GY - 100, F(600, 104), numColor, a);
+  text('GB available', GX - R + w + 22, GY - 100, F(400, 40), GRAY, a);
+  text(right, GX + (COLS - 1) * P + R, GY - 100, F(400, 40), rightColor, a, 'right');
+}
+
+// 0-4 s: a Mac mini and four build and test processes that start together.
+function sceneStart(t) {
+  background();
+  const a = eo(seg(t, 0.1, 0.7));
+  const mx = 300, my = 410;
+  const g = x.createLinearGradient(0, my, 0, my + 116);
+  g.addColorStop(0, '#34343a'); g.addColorStop(1, '#1b1b1e');
+  rr(mx, my, 380, 116, 28, g, '#48484e', a);
+  dot(mx + 338, my + 82, 4, WHITE, a * (0.7 + 0.3 * Math.sin(t * 3)), 14);
+  text('Mac mini', mx + 190, my + 176, F(500, 34), WHITE, a, 'center');
+  text('32 GB of memory', mx + 190, my + 220, F(400, 28), GRAY, a, 'center');
+  PROCS.forEach((p, i) => {
+    const s = 0.5 + i * 0.12, ca = eo(seg(t, s, s + 0.4));
+    const X = 820 + (i % 2) * 428, Y = 300 + Math.floor(i / 2) * 178 + (1 - ca) * 24;
+    rr(X, Y, 400, 150, 16, '#18181b', '#2e2e33', ca);
+    dot(X + 30, Y + 36, 7, p.color, ca, 12);
+    text(p.name, X + 50, Y + 44, F(500, 24), p.color, ca);
+    const typed = p.cmd.slice(0, Math.floor(seg(t, 1.1, 1.7) * p.cmd.length));
+    const cursor = t < 1.9 && Math.floor(t * 4) % 2 === 0 ? '▌' : '';
+    text('$ ' + typed + cursor, X + 26, Y + 92, M(400, 24), WHITE, ca);
+    const run = seg(t, 1.9, 6);
+    rr(X + 26, Y + 118, 348, 5, 2.5, '#2e2e33', null, ca * seg(t, 1.8, 2.0));
+    if (run > 0) rr(X + 26, Y + 118, 348 * (0.04 + run * 0.5), 5, 2.5, css(p.color), null, ca);
+  });
+  text('Four builds and tests. One Mac.', W / 2, 850, F(600, 64), WHITE, eo(seg(t, 2.0, 2.6)), 'center');
+}
+
+// 4-8 s: all four take memory at once, until nothing is left and the Mac freezes.
+function sceneFlood(u) {
+  background();
+  if (u > 3.2) u = 3.2; else if (u > 2.7) u = Math.floor(u / 0.25) * 0.25; else if (u > 2.2) u = Math.floor(u / 0.12) * 0.12;
+  const GY = 330, a = eo(seg(u, 0, 0.5));
+  const grow = eio(seg(u, 0.5, 2.9));
+  let sizes = PROCS.map(p => p.gb * grow), sum = sizes.reduce((s, v) => s + v, 0);
+  if (sum > 20) { sizes = sizes.map(v => v * 20 / sum); sum = 20; }
+  const red = seg(u, 2.3, 3.1);
+  const bounds = [384]; sizes.forEach(v => bounds.push(bounds[bounds.length - 1] + Math.round(v * 32)));
+  for (let i = 0; i < COLS * ROWS; i++) {
+    const [X, Y] = gp(i, GY);
+    let col = EMPTY, al = 1, glow = 0;
+    if (i < 384) { col = GRAY; al = 0.75; }
+    else for (let k = 0; k < 4; k++) if (i < bounds[k + 1]) { col = PROCS[k].color; al = 0.72 + 0.28 * Math.sin(u * 7 + i * 0.9); glow = 10; break; }
+    const rp = clamp(red * 1.25 - Math.floor(i / ROWS) / COLS * 0.25 - rnd(i) * 0.15) > 0.4 ? 1 : 0;
+    if (rp) { col = RED; al = 0.85 + 0.15 * rnd(i + 5); glow = 12; }
+    dot(X, Y, R, col, a * al, glow);
+  }
+  text('Apps', GX - R, GY - 30, F(400, 26), GRAY, a * (1 - red));
+  PROCS.forEach((p, k) => {
+    const cols = (bounds[k + 1] - bounds[k]) / ROWS;
+    text(p.name, GX - R + Math.ceil(bounds[k] / ROWS) * P, GY - 30, F(500, 26), p.color, a * seg(cols, 2.5, 4.5) * (1 - red));
+  });
+  header(20 - sum, red >= 1 ? 'Not responding' : '4 running', GY, a, mix(WHITE, RED, red), red >= 1 ? RED : GRAY);
+  text('Out of memory.', W / 2, 850, F(600, 64), RED, seg(u, 3.1, 3.2), 'center');
+}
+
+// 8-13 s: somewhere else, an iPad and a laptop try to connect.
+function sceneAway(u) {
+  background();
+  const a = eo(seg(u, 0.4, 0.9));
+  text('Later. Somewhere else.', W / 2, 150, F(400, 36), GRAY, a, 'center');
+  rr(250, 250, 640, 460, 34, '#0c0c0e', '#3c3c42', a, 3);
+  rr(274, 274, 592, 412, 14, '#141417', null, a);
+  if (u < 2.8) {
+    spinner(570, 440, 26, u, a);
+    text('Connecting to Mac mini…', 570, 530, F(400, 30), GRAY, a, 'center');
+  } else {
+    const e = eo(seg(u, 2.8, 3.1));
+    x.globalAlpha = e; x.strokeStyle = css(RED); x.lineWidth = 5; x.lineCap = 'round';
+    x.beginPath(); x.arc(570, 440, 30, 0, 6.2832); x.moveTo(558, 428); x.lineTo(582, 452); x.moveTo(582, 428); x.lineTo(558, 452); x.stroke();
+    x.lineCap = 'butt'; x.globalAlpha = 1;
+    text("Can't reach Mac mini", 570, 532, F(500, 32), RED, e, 'center');
+  }
+  text('iPad', 570, 770, F(400, 28), DIM, a, 'center');
+  rr(1050, 262, 620, 400, 18, '#0c0c0e', '#3c3c42', a, 3);
+  rr(1070, 282, 580, 360, 8, '#141417', null, a);
+  rr(990, 666, 740, 18, 9, '#2a2a2e', '#3c3c42', a, 2);
+  const cmd = 'ssh mini', typed = cmd.slice(0, Math.floor(seg(u, 1.0, 1.6) * cmd.length));
+  const cursor = u < 3.3 && Math.floor(u * 3) % 2 === 0 ? '▌' : '';
+  text('$ ' + typed + (u < 3.3 ? cursor : ''), 1100, 340, M(400, 26), WHITE, a);
+  if (u >= 3.3) {
+    text('ssh: connect to host mini port 22:', 1100, 384, M(400, 24), RED, 1);
+    text('Operation timed out', 1100, 420, M(400, 24), RED, 1);
+    text('$ ' + (Math.floor(u * 3) % 2 === 0 ? '▌' : ''), 1100, 468, M(400, 26), WHITE, 1);
+  }
+  text('Laptop', 1360, 770, F(400, 28), DIM, a, 'center');
+  text("And you're not there to restart it.", W / 2, 920, F(600, 64), WHITE, eo(seg(u, 3.5, 4.1)), 'center');
+}
+
+// 13-16 s: the red dots pull together into the logo.
+function sceneTitle(u) {
+  background();
+  x.font = F(600, 160);
+  const ww = x.measureText('Holdup').width, total = 80 + 50 + ww, sx = (W - total) / 2 + 10, sy = 420;
+  const done = seg(u, 1.0, 1.2);
+  if (done < 1) for (let i = 0; i < COLS * ROWS; i++) {
+    const [X0, Y0] = gp(i, 330), col = Math.floor(i / ROWS), row = i % ROWS;
+    const lx = sx + Math.floor(col / COLS * 3) * 30, ly = sy + Math.floor(row / ROWS * 5) * 30;
+    const d = rnd(i) * 0.35, p = eio(seg(u, 0.05 + d, 0.65 + d));
+    dot(lerp(X0, lx, p), lerp(Y0, ly, p), lerp(R, 10, p), mix(RED, AMBER, p), seg(u, 0, 0.12) * (1 - done) * lerp(0.9, 0.5, p), 0);
+  }
+  logo(sx, sy, 1, seg(u, 0.75, 1.1));
+  const wa = eo(seg(u, 0.7, 1.3));
+  text('Holdup', sx + 70 + 50 + (1 - wa) * 30, sy + 118, F(600, 160), WHITE, wa);
+  text('Your remote Mac stays reachable.', W / 2, 720, F(400, 50), GRAY, eo(seg(u, 1.3, 1.9)), 'center');
+}
+
+// 16-24 s: the same four through the queue. Two run, two wait for memory.
+function sceneQueue(u) {
+  background();
+  const GY = 240, a = eo(seg(u, 0, 0.5)), AY = GY + ROWS * P + 26;
+  const free = 20 - 10 * seg(u, .5, .9) - 5 * seg(u, .8, 1.2) + 5 * seg(u, 3, 3.4) - 8 * seg(u, 3.5, 4.3) + 10 * seg(u, 5.6, 6) - 4 * seg(u, 6.1, 6.8);
+  const blocks = [
+    { p: PROCS[0], c0: 24, n: 320, in0: 0.5, fill: [0.7, 5.6], out: 5.6 },
+    { p: PROCS[1], c0: 44, n: 160, in0: 0.8, fill: [1.0, 3.0], out: 3.0 },
+    { p: PROCS[2], c0: 54, n: 256, fly: 3.5, flyLen: 0.8, fill: [4.3, 14], amberCols: 64 },
+    { p: PROCS[3], c0: 24, n: 128, fly: 6.1, flyLen: 0.7, fill: [6.8, 14], amberCols: 32 },
+  ];
+  const owner = new Array(COLS * ROWS).fill(null);
+  for (let i = 0; i < 384; i++) owner[i] = { col: GRAY, al: 0.75, glow: 0 };
+  blocks.forEach(b => {
+    for (let j = 0; j < b.n; j++) {
+      const i = b.c0 * ROWS + j;
+      let al = 0;
+      if (b.fly !== undefined) { if (u >= b.fly + b.flyLen) al = 1; }
+      else al = seg(u, b.in0 + j / b.n * 0.3, b.in0 + j / b.n * 0.3 + 0.12) * (1 - seg(u, b.out + rnd(i) * 0.25, b.out + rnd(i) * 0.25 + 0.15));
+      if (al <= 0) continue;
+      const lit = j / b.n < seg(u, b.fill[0], b.fill[1]);
+      const rest = b.fly === undefined ? 0.3 : lerp(1, 0.3, seg(u, b.fly + b.flyLen, b.fly + b.flyLen + 0.6));
+      owner[i] = { col: b.p.color, al: al * (lit ? 0.8 + 0.2 * Math.sin(u * 5 + i * 0.9) : rest), glow: lit ? 10 : 0, mixEmpty: al };
+    }
+  });
+  for (let i = 0; i < COLS * ROWS; i++) {
+    const [X, Y] = gp(i, GY), o = owner[i];
+    if (!o || o.mixEmpty < 1) dot(X, Y, R, EMPTY, a);
+    if (o) dot(X, Y, R, o.col, a * o.al, o.glow);
+  }
+  // The amber dots are the next command: bright ones are memory it can have already.
+  [[blocks[2], 1.3, 3.0, 3.4, 5], [blocks[3], 4.4, 5.6, 6.0, 2]].forEach(([b, t0, w0, w1, have]) => {
+    if (u < t0 || u > b.fly + b.flyLen) return;
+    const brightN = lerp(have * 32, b.n, seg(u, w0, w1));
+    for (let j = 0; j < b.n; j++) {
+      const colA = COLS - 1 - Math.floor(j / 4), rowA = j % 4;
+      const X0 = GX + colA * P, Y0 = AY + rowA * P, [X1, Y1] = gp(b.c0 * ROWS + j, GY);
+      const d = (j / b.n) * b.flyLen * 0.5, p = eio(seg(u, b.fly + d, b.fly + d + b.flyLen * 0.5));
+      const inA = seg(u, t0 + j / b.n * 0.3, t0 + j / b.n * 0.3 + 0.1), bright = j < brightN;
+      dot(lerp(X0, X1, p), lerp(Y0, Y1, p), R, mix(AMBER, b.p.color, p), inA * (bright || p > 0 ? 1 : 0.28), bright ? 10 : 0);
+    }
+  });
+  const needA = seg(u, 1.6, 1.9) * (1 - seg(u, 3.0, 3.3)), needB = seg(u, 4.6, 4.9) * (1 - seg(u, 5.6, 5.9));
+  const labelX = GX + (COLS - 1) * P + R, labelY = AY + 4 * P + 30;
+  text('Build needs 3 GB more', labelX, labelY, F(500, 28), AMBER, needA, 'right');
+  text('Lint needs 2 GB more', labelX, labelY, F(500, 28), AMBER, needB, 'right');
+  text('Build has room. It starts.', labelX, labelY, F(500, 28), TEAL, seg(u, 3.4, 3.6) * (1 - seg(u, 4.2, 4.5)), 'right');
+  text('Lint has room. It starts.', labelX, labelY, F(500, 28), PINK, seg(u, 6.0, 6.2) * (1 - seg(u, 7.0, 7.3)), 'right');
+
+  text('Apps', GX - R, GY - 30, F(400, 26), GRAY, a);
+  text('Type-check', GX - R + 24 * P, GY - 30, F(500, 26), BLUE, a * seg(u, 0.6, 0.9) * (1 - seg(u, 5.6, 5.9)));
+  text('Tests', GX - R + 44 * P, GY - 30, F(500, 26), PURPLE, a * seg(u, 0.9, 1.2) * (1 - seg(u, 3.0, 3.3)));
+  text('Build', GX - R + 54 * P, GY - 30, F(500, 26), TEAL, seg(u, 4.2, 4.5));
+  text('Lint', GX - R + 24 * P, GY - 30, F(500, 26), PINK, seg(u, 6.7, 7.0));
+  const counts = u < 1.3 ? '2 running' : u < 3.5 ? '2 running, 2 waiting' : u < 5.6 ? '2 running, 1 waiting' : u < 6.1 ? '1 running, 1 waiting' : '2 running, 0 waiting';
+  header(free, counts, GY, a);
+
+  const state = [
+    u < 5.6 ? 'run' : 'done',
+    u < 3.0 ? 'run' : 'done',
+    u < 1.3 ? null : u < 3.5 ? 'Next' : 'run',
+    u < 1.3 ? null : u < 3.5 ? '#2 in line' : u < 6.1 ? 'Next' : 'run',
+  ];
+  PROCS.forEach((p, i) => {
+    const s = state[i]; if (!s) return;
+    const X = GX - R + (i % 2) * 761, Y = 800 + Math.floor(i / 2) * 62, w = 640;
+    const ra = a * (i < 2 ? seg(u, 0.6 + i * 0.3, 0.9 + i * 0.3) : seg(u, 1.3 + (i - 2) * 0.15, 1.6 + (i - 2) * 0.15));
+    if (s === 'run') dot(X + 10, Y - 10, 8, p.color, ra, 12);
+    else { x.globalAlpha = ra; x.strokeStyle = css(s === 'done' ? DIM : AMBER); x.lineWidth = 3.5; x.beginPath(); x.arc(X + 10, Y - 10, 7, 0, 6.2832); x.stroke(); x.globalAlpha = 1; }
+    text(p.name, X + 38, Y, F(500, 32), s === 'done' ? DIM : WHITE, ra);
+    text(p.gb + ' GB', X + w - 200, Y, F(400, 30), DIM, ra, 'right');
+    text(s === 'run' ? 'Running' : s === 'done' ? 'Done' : s, X + w, Y, F(s === 'Next' ? 500 : 400, 30), s === 'Next' ? AMBER : s === 'run' ? GRAY : DIM, ra, 'right');
+  });
+  text('Same four. They take turns.', W / 2, 1000, F(600, 56), WHITE, eo(seg(u, 4.6, 5.2)), 'center');
+}
+
+// 24-30 s: the iPad connects at once and shows the real menu bar app.
+function sceneEnd(u) {
+  background();
+  const a = eo(seg(u, 0, 0.5));
+  rr(281, 190, 538, 600, 38, '#0c0c0e', '#3c3c42', a, 3);
+  rr(307, 216, 486, 548, 16, '#000', null, a);
+  if (u < 1.1) {
+    spinner(550, 470, 26, u, a);
+    text('Connecting to Mac mini…', 550, 560, F(400, 30), GRAY, a, 'center');
+  } else {
+    const on = eo(seg(u, 1.1, 1.5)), h = 548, w = h * 768 / 866;
+    x.save(); x.beginPath(); x.roundRect(307, 216, 486, 548, 16); x.clip(); x.globalAlpha = on;
+    if (shot.complete && shot.naturalWidth) x.drawImage(shot, 550 - w / 2, 216, w, h);
+    x.restore(); x.globalAlpha = 1;
+    dot(486, 850, 8, GREEN, on, 14);
+    text('Connected', 506, 860, F(500, 30), GREEN, on);
+  }
+  const lx = 1070, la = eo(seg(u, 1.6, 2.2));
+  logo(lx + 8, 330, 0.8, la);
+  text('Holdup', lx + 100, 426, F(600, 124), WHITE, la);
+  text('Builds wait. Your Mac answers.', lx, 540, F(500, 48), WHITE, eo(seg(u, 2.1, 2.7)));
+  text('For a Mac mini or Mac Studio you reach remotely.', lx, 606, F(400, 30), GRAY, eo(seg(u, 2.5, 3.1)));
+  text('Works with Claude Code and Codex.', lx, 650, F(400, 30), GRAY, eo(seg(u, 2.7, 3.3)));
+  text('github.com/vladbabic/holdup', lx, 760, M(400, 32), BLUE, eo(seg(u, 3.2, 3.8)));
+}
+
+function renderFrame(t) {
+  x.setTransform(1, 0, 0, 1, 0, 0); x.globalAlpha = 1; x.shadowBlur = 0; x.textBaseline = 'alphabetic';
+  if (t < 4) { sceneStart(t); fade(seg(t, 3.6, 4)); }
+  else if (t < 8) { sceneFlood(t - 4); fade(1 - seg(t, 4, 4.4)); }
+  else if (t < 13) { sceneAway(t - 8); fade(seg(t, 12.6, 13)); }
+  else if (t < 16) { sceneTitle(t - 13); fade(seg(t, 15.6, 16)); }
+  else if (t < 24) { sceneQueue(t - 16); fade(seg(t, 23.6, 24)); }
+  else { sceneEnd(t - 24); fade(1 - seg(t, 24, 24.4)); fade(seg(t, 29.5, 30)); }
+  return true;
+}
+window.renderFrame = renderFrame;
+window.ready = new Promise(r => { if (shot.complete) r(true); else { shot.onload = () => r(true); shot.onerror = () => r(false); } });
+if (!navigator.webdriver && !location.search.includes('still')) {
+  const t0 = performance.now();
+  (function loop() { renderFrame(((performance.now() - t0) / 1000) % DURATION); requestAnimationFrame(loop); })();
+}
+</script>
