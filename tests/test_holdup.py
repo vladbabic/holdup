@@ -475,6 +475,7 @@ class Guard(unittest.TestCase):
         self.assertEqual(stream.wait(5), 0)  # it ends when nobody reads it any more
         self.assertEqual((shot["state"], shot["warning"]["repo"]), ("critical", "big"))
         self.assertRegex(shot["warning"]["place"], r"\b2\d s$")
+        self.assertGreater(shot["warning"]["gb"], 0.2)
         self.available(20)
         time.sleep(2.5)
         self.assertIsNone(holdup.read_json(beat, {})["stop_at"])
@@ -738,6 +739,20 @@ class Running(unittest.TestCase):
         self.assertEqual(s["state"], "waiting")
         self.assertEqual((len(s["running"]), [w["id"] for w in s["waiting"]]), (2, [str(p.pid) for p in self.started[2:]]))
         self.assertIsNone(s["running"][0]["share"])  # it never ran before
+        self.assertIsNone(s["running"][0]["left"])
+        self.assertEqual([r["holds"] for r in s["running"]], [5, 5])  # what it is expected to need, from the start
+        self.assertAlmostEqual(s["available"] - s["room"], 10, delta=0.1)
+        self.assertEqual(s["waiting"][0]["why"], "waits, commands may only take 10 GB")
+        self.assertAlmostEqual(s["waiting"][0]["missing"], 5, delta=0.1)
+        self.assertNotIn("why", s["waiting"][1])  # only the next one has a reason of its own
+
+    def test_view_shows_how_much_memory_the_next_command_needs(self):
+        self.available(7)
+        self.job(0, 3), self.job(1, 0)
+        s = self.shot()
+        self.assertEqual((len(s["running"]), s["waiting"][0]["why"]), (1, "needs 3.0 GB more"))  # 5 of the 7 GB are taken
+        self.assertAlmostEqual(s["waiting"][0]["missing"], 3, delta=0.1)
+        self.assertAlmostEqual(s["room"], 2, delta=0.1)
 
     def test_view_shows_a_command_that_gave_up(self):
         self.available(1.5)

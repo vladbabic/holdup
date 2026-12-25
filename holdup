@@ -671,6 +671,14 @@ def fits(need, running):
     return None
 
 
+def shortage(need, running):
+    """What the next command waits for: how much memory in GB, and the reason in a few words."""
+    missing, over = missing_gb(need, running), committed_gb(running) + need - BUDGET_GB if running else 0
+    if over > missing:
+        return over, "waits, commands may only take %.0f GB" % BUDGET_GB
+    return missing, "needs %s more" % gb(missing) if missing >= 0.05 else "starts now"
+
+
 def biggest_processes():
     rows = subprocess.run(["/bin/ps", "-axo", "pid=,comm="], stdout=subprocess.PIPE).stdout.decode(errors="replace")
     sized = []
@@ -1312,12 +1320,15 @@ class Views:
             if d["state"] == "running":
                 usual, ran = self.usual(d["label"], repo), now - d["started"]
                 left = usual - ran if usual else None
-                running.append(dict(row, gb=d["used"], share=min(1, ran / usual) if usual else None, note=(
+                running.append(dict(row, gb=d["used"], holds=max(d["need"], d["used"]), left=left, share=min(1, ran / usual) if usual else None, note=(
                     "for " + duration(ran) if left is None else
                     "about %s left" % duration(left) if left >= 1 else "longer than usual")))
             else:
                 waiting.append(dict(row, gb=d["need"], note="Needs about %s, waiting for %s" % (gb(d["need"]), duration(now - d["since"])),
                                     place="next" if not waiting else "#%d in line" % (len(waiting) + 1)))
+        busy = [d for d in rows if d["state"] == "running"]
+        if waiting:
+            waiting[0]["missing"], waiting[0]["why"] = shortage(waiting[0]["gb"], busy)
         recent = []
         for e in log[-6:][::-1]:
             at = time.mktime(time.strptime(e["at"], "%Y-%m-%d %H:%M:%S"))
@@ -1347,13 +1358,14 @@ class Views:
             target = beat_data.get("target") if stop_at else None
             target = target or (dict(servers[0], name="Dev server") if servers and servers[0]["gb"] >= GUARD_MIN_GB else None)
             warning = {"name": target["name"] if target else "Memory is critically low", "repo": target["repo"] if target else "",
-                       "note": "It uses " + gb(target["gb"]) if target else "No big dev server to stop",
+                       "gb": target["gb"] if target else None, "note": "It uses " + gb(target["gb"]) if target else "No big dev server to stop",
                        "place": "stops in " + duration(stop_at - now) if target and stop_at and stop_at > now else
                        "stopping" if target and on else ""}
         return {
             "state": "critical" if critical else "waiting" if waiting else "calm",
             "title": gb(free) + (" · %d waiting" % len(waiting) if waiting else ""),
             "free": "%s of %.0f GB available" % (gb(free)[:-3], self.total),
+            "total": self.total, "available": free, "room": max(0, room_gb(busy)),
             "parts": [{"name": "Apps", "share": (used - queue_gb - server_gb) / self.total, "text": gb(used - queue_gb - server_gb)},
                       {"name": "Commands", "share": queue_gb / self.total, "text": gb(queue_gb)},
                       {"name": "Dev servers", "share": server_gb / self.total, "text": gb(server_gb)}],
