@@ -9,8 +9,8 @@ When several coding agents run type-checks, tests and builds at the same time, a
 
 ## What it does
 
-- **Queue:** a hook puts `holdup` in front of heavy commands such as `tsc`, `vitest`, `eslint`, `next build`, `xcodebuild` and `cargo build`. Each one starts when there is enough memory for it.
-- **Measured memory:** Holdup measures how much memory each command uses in each repo, and uses that the next time. All worktrees of a repo share the same numbers.
+- **Queue:** a hook puts `holdup` in front of heavy commands such as `tsc`, `vitest`, `eslint`, `next build`, `xcodebuild` and `cargo build`. Each one starts when there is enough memory for it, in the order they came. A command that the rest of your Mac leaves no room for does not hold up the ones behind it.
+- **Measured memory:** Holdup measures how much memory each command uses in each repo, and expects the second highest of its last 8 runs the next time, so that one unusual run does not count. All worktrees of a repo share the same numbers.
 - **Protection:** if memory still runs critically low, it stops the queued command that started last and tells the agent that the command did not finish.
 - **Cleanup:** when a heavy command ends, Holdup stops the processes that it left behind, such as test workers that never quit.
 - **Guard (optional):** when memory is low, or a command waits for it, the guard stops dev servers that nobody has used for 15 minutes, and shuts down iOS simulators that nobody has used for 30 minutes. When memory stays critically low for 10 seconds and nothing is unused, it stops the dev server that uses the most memory. It recognizes Next.js, Vite, webpack and Storybook.
@@ -34,7 +34,7 @@ Then connect the agent you use:
 ~/.holdup/holdup --connect codex
 ```
 
-- **Claude Code:** this adds a hook to `~/.claude/settings.json` and raises the longest allowed command time to 30 minutes, so that a command can wait. Restart the sessions that are open.
+- **Claude Code:** this adds a hook to `~/.claude/settings.json` and raises the longest allowed command time to 30 minutes, so that a command can wait. A command gets that much time only when it has to wait at that moment. Otherwise the agent's own time limit stays. Restart the sessions that are open.
 - **Codex:** this adds a hook to `~/.codex/hooks.json`. Open Codex, type `/hooks` and approve it. Codex skips the hook until you do.
 
 The old settings file is kept next to the new one, with the ending `.before-holdup`. It can hold API keys, so only you can read it, and `--disconnect` and `./uninstall.sh` remove it.
@@ -57,7 +57,7 @@ You don't have to change how you work. When a command waits, the agent sees a me
 
 In the menu bar app, the grid is the whole memory of your Mac. Each running command has a block as big as the memory it is expected to need, and the block fills up while the command runs. The amber dots below are the next command: the bright ones are memory that it can have already, the others are what it still waits for. Hold the pointer over a line to see more about it.
 
-A command that waits for 25 minutes gives up with exit code 75 and says that it did not run.
+A command that waits for 25 minutes gives up with exit code 75 and says that it did not run. In Claude Code, a command that has to wait gets 30 minutes for the wait and the run together, whatever time limit the agent gave it.
 
 | Command | What it does |
 | --- | --- |

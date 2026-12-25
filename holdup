@@ -17,7 +17,9 @@ Used by the other parts:
 How it decides:
 - Commands start in the order they came. One starts when the expected memory of everything
   running stays within budget_gb and also fits in the memory that is available right now.
-- The expected memory is the highest of the last runs of the same command in the same repo.
+  A command that could not start even with nothing else running lets the ones behind it go first.
+- The expected memory is the second highest of the last 8 runs of the same command in the same
+  repo, so that one unusual run does not count. Up to 3 runs, it is the highest.
 - While a command runs, its memory is measured every second. If the Mac runs critically low,
   the newest queued command is stopped, so the Mac keeps working.
 - When a heavy command ends, the processes that it left behind are stopped.
@@ -399,17 +401,21 @@ def program_at(words):
     return i
 
 
-def rewrite(command, prefix):
-    """The command with `prefix` in front of every heavy part. Unchanged when nothing is heavy."""
-    spots = []
+def heavy_parts(command):
+    """(words, label) of every heavy simple command in a shell string."""
     for words in simple_commands(command):
         words = strip_keywords(words)
         if not words or words[0].text in NOT_COMMANDS:
             continue
-        if not classify([w.text for w in words]):
-            continue
-        spots.append(words[program_at(words)].start)
-    for at in sorted(set(spots), reverse=True):
+        label = classify([w.text for w in words])
+        if label:
+            yield words, label
+
+
+def rewrite(command, prefix):
+    """The command with `prefix` in front of every heavy part. Unchanged when nothing is heavy."""
+    spots = {words[program_at(words)].start for words, _ in heavy_parts(command)}
+    for at in sorted(spots, reverse=True):
         command = command[:at] + prefix + " " + command[at:]
     return command
 
@@ -606,7 +612,9 @@ def tickets(clean=True):
 def expected(repo, label):
     peaks = read_json(os.path.join(STATE, "history.json"), {}).get(repo + "|" + label)
     if peaks:
-        return max(0.5, max(peaks) * 1.1)
+        # One unusual run must not make the next ones wait for memory that they will not use.
+        usual = sorted(peaks)[-2] if len(peaks) >= 4 else max(peaks)
+        return max(0.5, usual * 1.1)
     guess = DEFAULT_GB.get(label) or DEFAULT_GB.get(re.match(r"[\w-]*", label)[0])
     return min(guess, BUDGET_GB / 2) if guess else OTHER_GB
 
@@ -671,6 +679,14 @@ def fits(need, running):
     return None
 
 
+def in_the_way(waiting, running):
+    """The waiting commands that the ones behind them must wait for. A command that could not start even with
+    nothing else running is not one of them: the rest of the Mac leaves too little memory for it, and its place in
+    the queue does not change that."""
+    without_us = available_gb() + sum(t["used"] for t in running)
+    return [t for t in waiting if t["need"] - ALONE_GB <= without_us]
+
+
 def shortage(need, running):
     """What the next command waits for: how much memory in GB, and the reason in a few words."""
     missing, over = missing_gb(need, running), committed_gb(running) + need - BUDGET_GB if running else 0
@@ -706,7 +722,7 @@ def wait_for_turn(queue, ticket):
         with queue:
             everyone = tickets()
             running = [d for n, d in everyone if d.get("state") == "running"]
-            ahead = [n for n, d in everyone if d.get("state") == "waiting" and n < ticket.name]
+            ahead = in_the_way([d for n, d in everyone if d.get("state") == "waiting" and n < ticket.name], running)
             why = "%d ahead in the queue" % len(ahead) if ahead else fits(ticket.data["need"], running)
             if not why:
                 ticket.data.update(state="running", started=time.time())
@@ -1131,6 +1147,19 @@ def has_rule(command, cwd):
     return False
 
 
+def must_wait(command, cwd):
+    """True when a heavy part of this command could not start right now. In doubt it says yes."""
+    try:
+        rows = [d for _, d in tickets(clean=False)] if state_is_ours() else []
+        running = [d for d in rows if d.get("state") == "running"]
+        if in_the_way([d for d in rows if d.get("state") == "waiting"], running):
+            return True
+        repo = repo_of(cwd or os.getcwd())
+        return any(fits(expected(repo, label), running) for _, label in heavy_parts(command))
+    except (OSError, ValueError, KeyError, TypeError):
+        return True
+
+
 def hook(client):
     raw = sys.stdin.read()
     if not HINT.search(raw):
@@ -1152,7 +1181,8 @@ def hook(client):
             "This Mac runs heavy commands through one memory queue. Run this instead, and let it wait:\n" + changed)
     else:
         out["updatedInput"] = dict(given, command=changed)
-        if changed != bare and not given.get("run_in_background"):
+        # Only a command that has to wait gets the time for it. Otherwise the time limit of the agent stays as it is.
+        if changed != bare and not given.get("run_in_background") and must_wait(bare, call.get("cwd")):
             out["updatedInput"]["timeout"] = CLAUDE_TIMEOUT_MS
     print(json.dumps({"hookSpecificOutput": out}))
     return 0

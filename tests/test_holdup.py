@@ -147,6 +147,15 @@ class Finding(unittest.TestCase):
             self.assertEqual(holdup.classify(words.split()), label)
 
 
+class Expected(unittest.TestCase):
+    def test_one_unusual_run_does_not_count(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(holdup, "STATE", d):
+            for peaks, gb in (([1, 1, 17, 1], 1.1), ([1, 17, 1, 17, 1], 18.7), ([9, 3, 4], 9.9), ([0.1] * 8, 0.5)):
+                holdup.write_json(os.path.join(d, "history.json"), {"/r|tsc": peaks})
+                with self.subTest(peaks):
+                    self.assertAlmostEqual(holdup.expected("/r", "tsc"), gb)
+
+
 class Shown(unittest.TestCase):
     def test_usual_time(self):
         v = holdup.Views()
@@ -201,18 +210,42 @@ class Shown(unittest.TestCase):
 
 
 class Hooks(unittest.TestCase):
+    def setUp(self):
+        """An empty queue of its own, so that what runs on this Mac does not change the answers."""
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.free = os.path.join(self.dir.name, "free")
+        self.available(100)
+        self.env = dict(os.environ, HOLDUP_STATE=os.path.join(self.dir.name, "state"), HOLDUP_FAKE_AVAILABLE=self.free,
+                        HOLDUP_BUDGET_GB="10", HOLDUP_ALONE_GB="1")
+
+    def available(self, gb):
+        with open(self.free, "w") as f:
+            f.write(str(gb))
+
     def call(self, client, **tool_input):
         body = json.dumps({"tool_name": "Bash", "tool_input": tool_input, "hook_event_name": "PreToolUse"})
-        r = subprocess.run([HOLDUP, "--hook", client], input=body.encode(), stdout=subprocess.PIPE)
+        r = subprocess.run([HOLDUP, "--hook", client], input=body.encode(), stdout=subprocess.PIPE, env=self.env)
         self.assertEqual(r.returncode, 0)
         return json.loads(r.stdout)["hookSpecificOutput"] if r.stdout else None
 
     def test_claude(self):
-        out = self.call("claude", command="npx tsc", description="d")
-        self.assertEqual(out["updatedInput"], {"command": HOLDUP + " npx tsc", "description": "d", "timeout": 1800000})
+        out = self.call("claude", command="npx tsc", description="d", timeout=60000)
+        self.assertEqual(out["updatedInput"], {"command": HOLDUP + " npx tsc", "description": "d", "timeout": 60000})
         self.assertNotIn("permissionDecision", out)  # normal permission checks stay in force
+        self.assertNotIn("timeout", self.call("claude", command="npx tsc")["updatedInput"])  # the agent's own limit stays
+
+    def test_claude_gets_time_to_wait(self):
+        self.available(2)  # a type-check is expected to need 4 GB, and 1 GB of that may come from other apps
+        for given in ({"timeout": 60000}, {}):
+            out = self.call("claude", command="cd a && npx tsc | tail", **given)
+            self.assertEqual(out["updatedInput"]["timeout"], 1800000)
+        self.available(3)
+        self.assertNotIn("timeout", self.call("claude", command="npx tsc")["updatedInput"])
+        self.assertEqual(self.call("claude", command="npx tsc && npx vitest run")["updatedInput"]["timeout"], 1800000)  # tests need 5
 
     def test_claude_background(self):
+        self.available(2)
         out = self.call("claude", command="npx tsc", run_in_background=True)
         self.assertNotIn("timeout", out["updatedInput"])
 
@@ -229,7 +262,7 @@ class Hooks(unittest.TestCase):
             with open(os.path.join(d, "project", ".claude", name), "w") as f:
                 json.dump({"permissions": rules}, f)
             body = {"tool_name": "Bash", "tool_input": {"command": command}, "cwd": os.path.join(d, "project")}
-            env = dict(os.environ, CLAUDE_CONFIG_DIR=os.path.join(d, "none"))
+            env = dict(self.env, CLAUDE_CONFIG_DIR=os.path.join(d, "none"))
             env.pop("CLAUDE_PROJECT_DIR", None)
             r = subprocess.run([HOLDUP, "--hook", client], input=json.dumps(body).encode(), stdout=subprocess.PIPE, env=env)
             self.assertEqual(r.returncode, 0)
@@ -692,6 +725,47 @@ class Running(unittest.TestCase):
         [j.wait(30) for j in jobs]
         with open(self.log) as f:
             self.assertEqual(f.read().split(), ["0", "1", "2", "3"])
+
+    def test_a_command_that_waits_for_the_others_keeps_its_place(self):
+        self.start("sleep 1.5")
+        self.start("echo big >>%s" % self.log, HOLDUP_OTHER_GB="8")  # 5 + 8 GB is over the budget of 10
+        self.start("echo small >>%s" % self.log)  # it would fit next to the first one
+        [j.wait(30) for j in self.started]
+        with open(self.log) as f:
+            self.assertEqual(f.read().split(), ["big", "small"])
+
+    def test_a_command_without_room_on_the_mac_lets_the_next_one_go_first(self):
+        self.available(20)
+        big = self.start("exit 0", HOLDUP_OTHER_GB="30")  # no place in the queue gives it the 27 GB that it waits for
+        small = self.start("exit 0")
+        self.assertEqual(small.wait(10), 0)
+        self.assertIsNone(big.poll())
+        self.available(100)
+        self.assertEqual(big.wait(10), 0)
+
+    def limit(self, command):
+        """The time limit that the hook gives a command which the agent started with a limit of 60 s."""
+        body = {"tool_name": "Bash", "tool_input": {"command": command, "timeout": 60000}, "cwd": self.dir.name}
+        env = dict(self.env, CLAUDE_CONFIG_DIR=os.path.join(self.dir.name, "none"))
+        env.pop("CLAUDE_PROJECT_DIR", None)
+        r = subprocess.run([HOLDUP, "--hook", "claude"], input=json.dumps(body).encode(), stdout=subprocess.PIPE, env=env)
+        return json.loads(r.stdout)["hookSpecificOutput"]["updatedInput"]["timeout"]
+
+    def test_hook_keeps_the_time_limit_of_the_agent_until_a_command_must_wait(self):
+        self.assertEqual(self.limit("npx tsc"), 60000)
+        self.job(0, 4)
+        self.assertEqual(self.limit("npx tsc"), 60000)  # 5 of the 10 GB are taken, and a type-check is expected to need 4
+        self.job(1, 4)
+        self.assertEqual(self.limit("npx tsc"), 1800000)  # now all 10 GB are taken
+        self.job(2, 0)
+        self.assertEqual(self.limit("npx tsc"), 1800000)  # and one more waits
+        [j.wait(30) for j in self.started]
+        self.assertEqual(self.limit("npx tsc"), 60000)
+
+    def test_hook_does_not_count_a_command_without_room_on_the_mac(self):
+        self.available(20)
+        self.start("exit 0", HOLDUP_OTHER_GB="30")
+        self.assertEqual(self.limit("npx tsc"), 60000)  # the type-check goes first, so it does not have to wait
 
     def test_waits_for_memory(self):
         self.available(1.5)  # the command needs 5
