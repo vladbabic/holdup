@@ -1,0 +1,1203 @@
+#!/usr/bin/python3 -I
+"""One memory queue for the heavy dev commands of this Mac: type-checks, tests, lint and builds.
+
+  ramq <command> [args]        wait until the command fits in memory, then run it
+  ramq --status                show what runs, what waits and how much memory is available
+  ramq --watch                 the same as a live view, until Ctrl-C
+  ramq --log [n]               show the last n finished commands
+  ramq --connect claude        send the heavy commands of Claude Code through the queue
+  ramq --connect codex         the same for Codex
+  ramq --disconnect claude     undo it (or codex)
+
+Used by the other parts:
+  ramq --json                  one line of JSON every second, for the menu bar app
+  ramq --guard                 watch the memory and stop a dev server when it runs critically low
+  ramq --hook claude|codex     the PreToolUse hook that --connect adds
+
+How it decides:
+- Commands start in the order they came. One starts when the expected memory of everything
+  running stays within budget_gb and also fits in the memory that is available right now.
+- The expected memory is the highest of the last runs of the same command in the same repo.
+- While a command runs, its memory is measured every second. If the Mac runs critically low,
+  the newest queued command is stopped, so the Mac keeps working.
+- Dev servers are not queued. If you install the guard, it stops the dev server that uses the most
+  when memory stays critically low for guard_after_s. It stops nothing else.
+
+Settings are optional: a JSON object in config.json next to this file, such as {"budget_gb": 12}.
+An environment variable such as RAMQ_BUDGET_GB wins over the file.
+"""
+import ctypes
+import errno
+import fcntl
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import time
+
+GB = 2 ** 30
+HOME = os.path.dirname(os.path.realpath(__file__))
+SELF = os.path.join(HOME, "ramq")
+_libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+
+
+def sysctl(name, kind=ctypes.c_int):
+    v = kind()
+    size = ctypes.c_size_t(ctypes.sizeof(v))
+    if _libc.sysctlbyname(name.encode(), ctypes.byref(v), ctypes.byref(size), None, ctypes.c_size_t(0)) != 0:
+        raise OSError(ctypes.get_errno(), name)
+    return v.value
+
+
+def read_json(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+_config = read_json(os.path.join(HOME, "config.json"), {})
+
+
+def _num(name, default):
+    for value in (os.environ.get("RAMQ_" + name.upper()), _config.get(name) if isinstance(_config, dict) else None):
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            pass
+    return default
+
+
+TOTAL_GB = sysctl("hw.memsize", ctypes.c_uint64) / GB
+BUDGET_GB = _num("budget_gb", TOTAL_GB * 0.6)  # all queued commands together
+RESERVE_GB = _num("reserve_gb", 0)  # must stay available when several commands run together
+ALONE_GB = _num("alone_gb", TOTAL_GB * 0.1)  # a command that runs alone may push this much of other apps to swap
+CRITICAL_GB = _num("critical_gb", TOTAL_GB * 0.03)  # below this, the newest command is stopped
+CRITICAL_LEVEL = 25  # the same, for the percentage of memory that is neither locked nor compressed
+JOB_CAP_GB = _num("job_cap_gb", TOTAL_GB * 0.75)  # no single command may use more
+MAX_WAIT_S = _num("max_wait_s", 25 * 60)  # then give up with exit code 75
+GUARD_AFTER_S = _num("guard_after_s", 10)  # the queue reacts after 2 s, so it goes first
+GUARD_PAUSE_S = _num("guard_pause_s", 20)  # between two stopped dev servers
+GUARD_MIN_GB = _num("guard_min_gb", 2)  # stopping a smaller dev server would not help
+VITEST_WORKERS = "%d" % _num("vitest_workers", max(2, (os.cpu_count() or 4) // 2))
+CLAUDE_TIMEOUT_MS = 30 * 60 * 1000  # wait and run time together
+EXIT_NO_MEMORY = 75
+GAVE_UP = "it waited too long and never ran"
+
+# In /tmp, because the Codex sandbox may write there and not in the home folder.
+STATE = os.environ.get("RAMQ_STATE") or "/private/tmp/ram-queue-%d" % os.getuid()
+
+# Expected memory in GB before a command has a history.
+DEFAULT_GB = {
+    "tsc": 4, "vitest": 5, "vitest files": 2, "eslint": 4, "next build": 6, "build": 5,
+    "xcodebuild": 6, "swift": 4, "cargo": 4, "playwright": 3, "knip": 3, "convex codegen": 3,
+}
+OTHER_GB = _num("other_gb", min(4, BUDGET_GB / 2))
+
+# --------------------------------------------------------------------------- finding commands
+
+KEYWORDS = {"if", "then", "elif", "else", "do", "while", "until", "!", "{", "}", "time", "coproc"}
+NOT_COMMANDS = {"for", "case", "select", "function", "[[", "[", "test", "echo", "printf", "export", "alias"}
+SHELLS = {"bash", "zsh", "sh"}
+ASSIGN = re.compile(r"^[A-Za-z_]\w*\+?=")
+HINT = re.compile(r"tsc|tsgo|type-?check|vitest|jest|eslint|lint|playwright|test|build|knip|codegen|cargo|turbo|webpack")
+
+
+class Word:
+    __slots__ = ("start", "text")
+
+    def __init__(self, start):
+        self.start, self.text = start, ""
+
+
+def simple_commands(s):
+    """Every simple command in a shell string, as lists of Word. Looks inside ( ), $( ) and ` `."""
+    out = []
+    _scan(s, 0, "", out)
+    return out
+
+
+def _scan(s, i, end, out):
+    n, words, word, target, heredocs = len(s), [], None, False, []
+
+    def close_word():
+        nonlocal word, target
+        if word is not None:
+            if not target:
+                words.append(word)
+            word, target = None, False
+
+    def flush():
+        nonlocal words
+        close_word()
+        if words:
+            out.append(words)
+        words = []
+
+    while i < n:
+        c = s[i]
+        if end and c == end:
+            flush()
+            return i + 1
+        if c == "\n":
+            flush()
+            i += 1
+            for delim, dash in heredocs:
+                while i < n:
+                    j = s.find("\n", i)
+                    j = n if j < 0 else j
+                    line, i = s[i:j], j + 1
+                    if (line.lstrip("\t") if dash else line) == delim:
+                        break
+            heredocs = []
+            continue
+        if c in " \t\r":
+            close_word()
+            i += 1
+            continue
+        if c in ";|" or (c == "&" and s[i + 1:i + 2] != ">"):
+            flush()
+            i += 1
+            continue
+        if c == "#" and word is None:
+            j = s.find("\n", i)
+            i = n if j < 0 else j
+            continue
+        if c in "<>" or c == "&":
+            if word is not None and word.text.isdigit():
+                word = None
+            close_word()
+            m = re.compile(r"&?[<>]+[&|-]?").match(s, i)
+            op, i = m.group(), m.end()
+            if op.startswith("<<") and not op.startswith("<<<"):
+                m = re.compile(r"[ \t]*(['\"]?)([^\s'\"<>;&|()]+)\1").match(s, i)
+                if m:
+                    heredocs.append((m.group(2).replace("\\", ""), op.endswith("-")))
+                    i = m.end()
+                continue
+            if s[i:i + 1] == "(":
+                i = _scan(s, i + 1, ")", out)
+                continue
+            target = not op.endswith("-")
+            continue
+        if c == "(":
+            if word is None:
+                flush()
+                i = _scan(s, i + 1, ")", out)
+            else:
+                i = _scan(s, i + 1, ")", [])
+            continue
+        if c == ")":
+            flush()
+            i += 1
+            continue
+        if word is None:
+            if c == "\\" and s[i + 1:i + 2] == "\n":
+                i += 2
+                continue
+            word = Word(i)
+        if c == "\\":
+            if s[i + 1:i + 2] != "\n":
+                word.text += s[i + 1:i + 2]
+            i += 2
+        elif c == "'":
+            j = s.find("'", i + 1)
+            j = n if j < 0 else j
+            word.text += s[i + 1:j]
+            i = j + 1
+        elif c == '"':
+            i += 1
+            while i < n and s[i] != '"':
+                if s[i] == "\\":
+                    word.text += s[i + 1:i + 2]
+                    i += 2
+                elif s.startswith("$(", i) and not s.startswith("$((", i):
+                    i = _scan(s, i + 2, ")", out)
+                    word.text += "\0"
+                elif s[i] == "`":
+                    i = _scan(s, i + 1, "`", out)
+                    word.text += "\0"
+                else:
+                    word.text += s[i]
+                    i += 1
+            i += 1
+        elif s.startswith("$((", i):
+            j = s.find("))", i)
+            i = n if j < 0 else j + 2
+            word.text += "\0"
+        elif s.startswith("$(", i):
+            i = _scan(s, i + 2, ")", out)
+            word.text += "\0"
+        elif c == "`":
+            i = _scan(s, i + 1, "`", out)
+            word.text += "\0"
+        else:
+            word.text += c
+            i += 1
+    flush()
+    return i
+
+
+def _skip_options(w, i, with_value=()):
+    while i < len(w) and w[i].startswith("-") and w[i] != "--":
+        i += 2 if w[i] in with_value else 1
+    return i + 1 if i < len(w) and w[i] == "--" else i
+
+
+def _files(args):
+    return any(not a.startswith("-") and ("/" in a or re.search(r"\.[cm]?[jt]sx?$", a)) for a in args)
+
+
+def tool(w):
+    """Label of a tool call such as ['tsc', '-p', 'convex'], or None when it is not heavy."""
+    if not w:
+        return None
+    name = re.sub(r"\.(js|mjs|cjs)$", "", os.path.basename(w[0]))
+    name = re.sub(r"(?<=.)@[\w.^~-]+$", "", name)
+    a = w[1:]
+    has = lambda *flags: any(x in flags for x in a)
+    if name in ("tsc", "tsgo", "vue-tsc"):
+        if has("-v", "--version", "-h", "--help", "--init", "--showConfig", "-w", "--watch", "--listFilesOnly"):
+            return None
+        for k, x in enumerate(a):
+            if x in ("-p", "--project", "-b", "--build") and k + 1 < len(a):
+                return "tsc " + os.path.normpath(re.sub(r"/?tsconfig\.json$", "", a[k + 1]) or ".")
+        return "tsc files" if _files(a) else "tsc"
+    if name == "vitest":
+        if has("-v", "--version", "-h", "--help", "list", "watch", "dev", "--watch", "-w", "--ui"):
+            return None
+        if _files([x for x in a if x != "run"]):
+            return "vitest files"
+        projects = [x.split("=", 1)[1] for x in a if x.startswith("--project=")]
+        projects += [a[k + 1] for k, x in enumerate(a[:-1]) if x == "--project"]
+        return " ".join(["vitest"] + sorted(projects))
+    if name == "jest":
+        return None if has("--watch", "--version", "--help") else "vitest"
+    if name == "eslint":
+        return None if has("-v", "--version", "-h", "--help", "--print-config", "--init") else "eslint"
+    if name == "knip":
+        return "knip"
+    if name == "playwright":
+        return "playwright" if a[:1] == ["test"] and not has("--ui", "--list", "--help") else None
+    if name == "next":
+        return "next build" if a[:1] == ["build"] else None
+    if name == "convex":
+        return "convex codegen" if a[:1] == ["codegen"] else None
+    if name == "turbo" and a[:1] == ["run"]:
+        return script(a[1:])
+    if name in ("storybook", "vite", "turbo", "webpack"):
+        return "build" if name == "webpack" and not has("serve", "--watch", "--version") or a[:1] == ["build"] else None
+    if name == "xcodebuild":
+        quiet = ("-version", "-list", "-showsdks", "-showBuildSettings", "-showdestinations", "-help", "-usage",
+                 "-license", "-checkFirstLaunchStatus", "-runFirstLaunch", "-downloadPlatform", "-exportArchive")
+        return None if has(*quiet) else "xcodebuild"
+    if name == "swift":
+        return "swift" if a[:1] in (["build"], ["test"]) and not has("--help", "--show-bin-path") else None
+    if name == "cargo":
+        sub = [x for x in a if not x.startswith(("-", "+"))][:1]
+        return "cargo" if sub and sub[0] in ("build", "test", "check", "clippy", "b", "t", "c", "nextest") else None
+    return None
+
+
+def script(w):
+    """Label of a package.json script such as ['type-check:convex'], or None."""
+    if not w:
+        return None
+    s = w[0]
+    if re.search(r"watch|debug|:ui$|headed|storybook$", s) and s not in ("test:ui", "build-storybook", "test:storybook"):
+        return None
+    if re.match(r"(type-?check|tsc|check-types)\b", s):
+        return "tsc" + s[re.match(r"type-?check|tsc|check-types", s).end():]
+    if re.match(r"lint\b", s):
+        return "eslint" + s[4:]
+    if re.match(r"test:e2e", s):
+        return "playwright"
+    if re.match(r"test\b", s):
+        return "vitest files" if _files(w[1:]) else "vitest " + s
+    if re.match(r"build(:|-storybook$|$)", s):
+        return "build" if s == "build" else "build " + s
+    return "knip" if s == "knip" else None
+
+
+def classify(w):
+    """Label of one simple command given as words, or None when it is not heavy."""
+    i = 0
+    while i < len(w):
+        name = os.path.basename(w[i])
+        if ASSIGN.match(w[i]) or name in ("command", "exec", "nohup", "noglob", "builtin", "xcrun"):
+            i += 1
+        elif name in ("env", "time", "caffeinate", "arch"):
+            i = _skip_options(w, i + 1)
+        elif name in ("nice", "xargs", "taskpolicy", "sudo"):
+            i = _skip_options(w, i + 1, ("-n", "-I", "-P", "-L", "-c", "-d", "-g", "-t", "-l", "-u", "-s"))
+        elif name in ("timeout", "gtimeout"):
+            i = _skip_options(w, i + 1, ("-k", "-s", "--signal", "--kill-after")) + 1
+        else:
+            break
+    w = w[i:]
+    if not w:
+        return None
+    name, a = os.path.basename(w[0]), w[1:]
+    if name == "ramq":
+        return None
+    if name in SHELLS:
+        for k, x in enumerate(a):
+            if re.match(r"^-[a-z]*c$", x) and k + 1 < len(a):
+                for c in simple_commands(a[k + 1]):
+                    label = classify([v.text for v in strip_keywords(c)])
+                    if label:
+                        return label
+        return None
+    if name in ("npx", "pnpx", "bunx"):
+        return tool(a[_skip_options(a, 0, ("-p", "--package", "-c")):])
+    if name in ("pnpm", "npm", "yarn", "bun"):
+        valued = ("--dir", "-C", "--filter", "-F", "--prefix", "-w" if name == "npm" else "", "--workspace", "--cwd")
+        i = _skip_options(a, 0, valued)
+        sub, rest = a[i:i + 1], a[i + 1:]
+        if sub and sub[0] in ("exec", "dlx", "x"):
+            return tool(rest[_skip_options(rest, 0, valued):])
+        if sub and sub[0] in ("run", "run-script"):
+            return script(rest[_skip_options(rest, 0, valued):])
+        if sub and sub[0] == "t":
+            return "vitest test"
+        return script(a[i:]) or tool(a[i:])
+    if name == "node":
+        i = _skip_options(a, 0, ("-r", "--require", "--import", "--loader", "-C", "--conditions"))
+        return tool(a[i:])
+    return tool(w)
+
+
+def strip_keywords(words):
+    i = 0
+    while i < len(words) and (words[i].text in KEYWORDS or (i and words[i - 1].text == "time" and words[i].text == "-p")):
+        i += 1
+    return words[i:]
+
+
+def rewrite(command, prefix):
+    """The command with `prefix` in front of every heavy part. Unchanged when nothing is heavy."""
+    spots = []
+    for words in simple_commands(command):
+        words = strip_keywords(words)
+        if not words or words[0].text in NOT_COMMANDS:
+            continue
+        if not classify([w.text for w in words]):
+            continue
+        i = 0
+        while ASSIGN.match(words[i].text) or words[i].text in ("exec", "command", "builtin", "noglob"):
+            i += 1
+        spots.append(words[i].start)
+    for at in sorted(set(spots), reverse=True):
+        command = command[:at] + prefix + " " + command[at:]
+    return command
+
+
+# --------------------------------------------------------------------------- memory
+
+def available_gb():
+    fake = os.environ.get("RAMQ_FAKE_AVAILABLE")  # tests: a file that holds the number
+    if fake:
+        with open(fake) as f:
+            return float(f.read())
+    # Free, file-backed and purgeable memory. The kernel's own kern.memorystatus_level is not used:
+    # it also counts memory that apps are using, and showed 27 GB when 15 GB was really available.
+    v = (ctypes.c_uint32 * 64)()  # vm_statistics64: 4 counts, 9 uint64, then the counts used here
+    count = ctypes.c_uint32(38)
+    _libc.mach_host_self.restype = ctypes.c_uint32
+    if _libc.host_statistics64(_libc.mach_host_self(), 4, v, ctypes.byref(count)) != 0:
+        raise OSError(errno.EPERM, "memory statistics")
+    free, purgeable, external = v[0], v[22], v[34]
+    return (free + purgeable + external) * os.sysconf("SC_PAGE_SIZE") / GB
+
+
+def pressure_critical():
+    if os.environ.get("RAMQ_FAKE_AVAILABLE"):
+        return False
+    try:
+        return (sysctl("kern.memorystatus_vm_pressure_level") >= 4
+                or sysctl("kern.memorystatus_level") < CRITICAL_LEVEL)
+    except OSError:
+        return False
+
+
+def memory_critical():
+    return available_gb() < CRITICAL_GB or pressure_critical()
+
+
+class _Usage(ctypes.Structure):  # rusage_info_v2
+    _fields_ = [("uuid", ctypes.c_uint8 * 16), ("before", ctypes.c_uint64 * 7), ("footprint", ctypes.c_uint64),
+                ("after", ctypes.c_uint64 * 10)]
+
+
+def footprint(pid):
+    u = _Usage()
+    return u.footprint if _libc.proc_pid_rusage(pid, 2, ctypes.byref(u)) == 0 else 0
+
+
+def tree(pid):
+    found, todo = [], [pid]
+    while todo:
+        p = todo.pop()
+        found.append(p)
+        buf = (ctypes.c_int * 2048)()
+        count = _libc.proc_listchildpids(p, buf, ctypes.sizeof(buf))
+        todo += [k for k in buf[:max(count, 0)] if k > 0 and k not in found]
+    return found
+
+
+# --------------------------------------------------------------------------- queue
+
+def say(text):
+    try:
+        sys.stderr.write("[ramq] %s\n" % text)
+        sys.stderr.flush()
+    except OSError:
+        pass
+
+
+def repo_of(path):
+    """Folder name of the main checkout, the same for all worktrees of a repo."""
+    d = os.path.realpath(path)
+    while True:
+        g = os.path.join(d, ".git")
+        if os.path.isdir(g):
+            return d
+        if os.path.isfile(g):
+            with open(g) as f:
+                target = f.read().replace("gitdir:", "").strip()
+            return os.path.join(d, target).split("/.git/")[0]
+        if d == "/":
+            return os.path.realpath(path)
+        d = os.path.dirname(d)
+
+
+def open_state():
+    try:
+        os.mkdir(STATE, 0o700)
+    except FileExistsError:
+        pass
+    st = os.lstat(STATE)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+        raise PermissionError(errno.EPERM, "not our folder", STATE)
+    return os.open(os.path.join(STATE, "lock"), os.O_RDWR | os.O_CREAT, 0o600)
+
+
+def write_json(path, data):
+    tmp = "%s.%d" % (path, os.getpid())
+    with open(tmp, "w") as f:
+        json.dump(data, f)
+    os.replace(tmp, path)
+
+
+class Ticket:
+    """A place in the queue. The open file is locked for as long as the command lives, so a
+    killed command frees its place by itself."""
+
+    def __init__(self, label, repo, need):
+        self.data = {"label": label, "repo": repo, "need": need, "used": 0, "state": "waiting",
+                     "since": time.time(), "pid": os.getpid()}
+        self.name = "%020d-%d.ticket" % (time.time_ns(), os.getpid())
+        self.path = os.path.join(STATE, self.name)
+        self.fd = os.open(self.path + ".new", os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+        fcntl.flock(self.fd, fcntl.LOCK_EX)
+        self.save()
+        os.rename(self.path + ".new", self.path)
+
+    def save(self):
+        raw = json.dumps(self.data).encode()
+        os.pwrite(self.fd, raw + b" " * max(0, 600 - len(raw)), 0)
+
+    def drop(self):
+        for p in (self.path, self.path + ".new"):
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+
+
+def tickets(clean=True):
+    """All living tickets in order, as (name, data)."""
+    out = []
+    for name in sorted(os.listdir(STATE)):
+        if not name.endswith(".ticket"):
+            continue
+        path = os.path.join(STATE, name)
+        try:
+            fd = os.open(path, os.O_RDWR)
+        except OSError:
+            continue
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if clean:
+                    os.unlink(path)  # its owner is gone
+                continue
+            except BlockingIOError:
+                out.append((name, json.loads(os.pread(fd, 4096, 0) or b"{}")))
+        except (OSError, ValueError):
+            pass
+        finally:
+            os.close(fd)
+    return out
+
+
+def expected(repo, label):
+    peaks = read_json(os.path.join(STATE, "history.json"), {}).get(repo + "|" + label)
+    if peaks:
+        return max(0.5, max(peaks) * 1.1)
+    guess = DEFAULT_GB.get(label) or DEFAULT_GB.get(re.match(r"[\w-]*", label)[0])
+    return min(guess, BUDGET_GB / 2) if guess else OTHER_GB
+
+
+class Queue:
+    def __init__(self):
+        self.lock_fd = open_state()
+
+    def __enter__(self):
+        fcntl.flock(self.lock_fd, fcntl.LOCK_EX)
+
+    def __exit__(self, *_):
+        fcntl.flock(self.lock_fd, fcntl.LOCK_UN)
+
+    def record(self, data, exit_code, reason):
+        """Remember the peak for the next estimate, and add a log line. No arguments are stored."""
+        now = time.time()
+        with self:
+            path = os.path.join(STATE, "history.json")
+            h = read_json(path, {})
+            if data["used_peak"] > 0.05 and (exit_code in (0, 1, 2) or reason):
+                key = data["repo"] + "|" + data["label"]
+                h[key] = (h.get(key, []) + [round(data["used_peak"], 2)])[-8:]
+                write_json(path, h)
+            self.log(label=data["label"], repo=os.path.basename(data["repo"]),
+                     waited_s=round(data["started"] - data["since"]), ran_s=round(now - data["started"]),
+                     peak_gb=round(data["used_peak"], 1), exit=exit_code, stopped=reason)
+
+    @staticmethod
+    def log(**entry):
+        log = os.path.join(STATE, "log.jsonl")
+        if os.path.exists(log) and os.path.getsize(log) > 500_000:
+            os.replace(log, log + ".old")
+        with open(log, "a") as f:
+            f.write(json.dumps(dict({"at": time.strftime("%Y-%m-%d %H:%M:%S")}, **entry)) + "\n")
+
+
+def fits(need, running):
+    """None when a command may start now, otherwise the reason to wait."""
+    committed = sum(max(t["need"], t["used"]) for t in running)
+    if running and committed + need > BUDGET_GB:
+        return "%d running, %.0f of %.0f GB taken, this one needs about %.0f GB" % (
+            len(running), committed, BUDGET_GB, need)
+    still_growing = sum(max(0, t["need"] - t["used"]) for t in running)
+    free = available_gb() - still_growing
+    if free - need < (RESERVE_GB if running else -ALONE_GB):
+        return "%.0f GB of memory is available and this one needs about %.0f GB" % (max(free, 0), need)
+    return None
+
+
+def biggest_processes():
+    rows = subprocess.run(["/bin/ps", "-axo", "pid=,comm="], stdout=subprocess.PIPE).stdout.decode(errors="replace")
+    sized = []
+    for row in rows.splitlines():
+        pid, _, name = row.strip().partition(" ")
+        sized.append((footprint(int(pid)) / GB, os.path.basename(name.strip()), pid))
+    return ", ".join("%s %.1f GB (pid %s)" % (n, g, p) for g, n, p in sorted(sized, reverse=True)[:3])
+
+
+def wait_for_memory(need):
+    """The wait of a command that cannot reach the queue, such as one in a read-only sandbox."""
+    end = time.time() + MAX_WAIT_S
+    while fits(need, []):
+        if time.time() > end:
+            say("gave up: %s. The command did NOT run." % fits(need, []))
+            return False
+        time.sleep(1)
+    return True
+
+
+def wait_for_turn(queue, ticket):
+    began = told = time.time()
+    first = True
+    while True:
+        with queue:
+            everyone = tickets()
+            running = [d for n, d in everyone if d.get("state") == "running"]
+            ahead = [n for n, d in everyone if d.get("state") == "waiting" and n < ticket.name]
+            why = "%d ahead in the queue" % len(ahead) if ahead else fits(ticket.data["need"], running)
+            if not why:
+                ticket.data.update(state="running", started=time.time())
+                ticket.save()
+                if not first:
+                    say("starting after %d s" % (time.time() - began))
+                return True
+        now = time.time()
+        if now - began > MAX_WAIT_S:
+            say("gave up after %d min: %s." % (MAX_WAIT_S / 60, why))
+            say("The command did NOT run. Biggest processes: %s" % biggest_processes())
+            return False
+        if first or now - told > 60:
+            say("waiting for memory: %s. This is normal, do not start the command another way." % why)
+            told, first = now, False
+        time.sleep(0.5)
+
+
+def newest_running(ticket):
+    names = [n for n, d in tickets(clean=False) if d.get("state") == "running"]
+    return not names or max(names, key=lambda n: _started(n)) == ticket.name
+
+
+def _started(name):
+    return read_json(os.path.join(STATE, name), {}).get("started", 0)
+
+
+def stop_tree(child):
+    stop_pids(tree(child.pid), child)
+
+
+def stop_pids(pids, child=None):
+    """Asks the processes to end and kills what is left after 4 s."""
+    for sig, patience in ((signal.SIGTERM, 4), (signal.SIGKILL, 4)):
+        for p in pids:
+            try:
+                os.kill(p, sig)
+            except OSError:
+                pass
+        end = time.time() + patience
+        while time.time() < end:
+            if (not child or child.poll() is not None) and not any(footprint(p) for p in pids[1 if child else 0:]):
+                return
+            time.sleep(0.1)
+
+
+def lower_priority():
+    """Keeps the desktop and remote access responsive while heavy commands use all cores."""
+    try:
+        os.nice(10)
+    except OSError:
+        pass  # not allowed in the Codex sandbox
+
+
+def run(argv):
+    if os.environ.get("RAMQ_ACTIVE"):  # a queued command that starts another one
+        os.execvp(argv[0], argv)
+    label = classify(argv) or os.path.basename(argv[0])
+    env = dict(os.environ, RAMQ_ACTIVE="1")
+    if label.startswith("vitest"):
+        env.setdefault("VITEST_MAX_WORKERS", VITEST_WORKERS)
+    queue = ticket = None
+    repo = repo_of(os.getcwd())
+    try:
+        queue = Queue()
+        ticket = Ticket(label, repo, expected(repo, label))
+    except OSError as e:
+        say("no access to the queue (%s); running with the memory check only." % (e.strerror or e))
+
+    for s in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(s, lambda num, _: sys.exit(128 + num))
+    child, reason, code = None, None, 1
+    try:
+        if not (wait_for_turn(queue, ticket) if ticket else wait_for_memory(expected(repo, label))):
+            if ticket:
+                queue.log(label=label, repo=os.path.basename(repo), waited_s=round(time.time() - ticket.data["since"]),
+                          ran_s=0, peak_gb=0, exit=EXIT_NO_MEMORY, stopped=GAVE_UP)
+            return EXIT_NO_MEMORY
+        try:
+            child = subprocess.Popen(argv, env=env, pass_fds=(ticket.fd,) if ticket else (),
+                                     preexec_fn=lower_priority)
+        except OSError as e:
+            say("cannot start %s: %s" % (argv[0], e.strerror))
+            return 127 if e.errno == errno.ENOENT else 126
+        peak, low = 0, 0
+        while True:
+            try:
+                code = child.wait(timeout=1)
+                break
+            except subprocess.TimeoutExpired:
+                pass
+            except KeyboardInterrupt:
+                continue  # the child got the same Ctrl-C
+            used = sum(footprint(p) for p in tree(child.pid)) / GB
+            peak = max(peak, used)
+            if ticket:
+                ticket.data.update(used=round(used, 2), used_peak=peak)
+                ticket.save()
+            free = available_gb()
+            low = low + 1 if memory_critical() else 0
+            if used > JOB_CAP_GB:
+                reason = "it used %.0f GB, more than the limit of %.0f GB" % (used, JOB_CAP_GB)
+            elif low >= 2:
+                if not ticket:
+                    reason = "only %.1f GB of memory was left on the Mac" % free
+                else:
+                    with queue:  # one stop at a time, newest first, with a pause to let memory recover
+                        mark = os.path.join(STATE, "last-stop")
+                        recent = os.path.exists(mark) and time.time() - os.path.getmtime(mark) < 6
+                        if not recent and newest_running(ticket):
+                            open(mark, "w").close()
+                            reason = "only %.1f GB of memory was left on the Mac" % free
+            if reason:
+                stop_tree(child)
+                say("stopped this command (%s): %s. It did NOT finish." % (label, reason))
+                return EXIT_NO_MEMORY
+        return code if code >= 0 else 128 - code
+    finally:
+        if child and child.poll() is None:
+            stop_tree(child)
+        if ticket:
+            if child:
+                ticket.data.setdefault("used_peak", 0)
+                try:
+                    queue.record(ticket.data, code, reason)
+                except OSError:
+                    pass
+            ticket.drop()
+
+
+# --------------------------------------------------------------------------- guard for dev servers
+
+DEV_SERVER = re.compile(
+    r"^(\S*/)?(node|bun)\s(\S+\s)*?(\S*/)?("
+    r"(next|storybook(\.js|\.cjs)?)\s+dev(\s|$)"
+    r"|vite(\.js)?(?!\s+(build|preview|optimize))(\s|$)"
+    r"|webpack(\.js)?\s+serve(\s|$)|webpack-dev-server(\.js)?(\s|$))")
+
+
+def find_dev_servers(rows):
+    """The top process of every dev server. `rows` maps a pid to (parent pid, command line)."""
+    found = {pid for pid, (_, command) in rows.items() if DEV_SERVER.match(command)}
+    # Next renames its server process, and `next start` looks the same. Only a dev one has helpers from .next/dev.
+    for parent, command in rows.values():
+        if "/.next/dev/" in command and rows.get(parent, (0, ""))[1].startswith("next-server"):
+            found.add(parent)
+
+    def inside_another(pid):
+        seen = {pid}
+        pid = rows[pid][0]
+        while pid in rows and pid not in seen:
+            if pid in found:
+                return True
+            seen.add(pid)
+            pid = rows[pid][0]
+        return False
+
+    return sorted(pid for pid in found if not inside_another(pid))
+
+
+def my_processes():
+    out = subprocess.run(["/bin/ps", "-xwwo", "pid=,ppid=,command="], stdout=subprocess.PIPE).stdout
+    rows = {}
+    for line in out.decode(errors="replace").splitlines():
+        parts = line.split(None, 2)
+        if len(parts) == 3:
+            rows[int(parts[0])] = (int(parts[1]), parts[2])
+    return rows
+
+
+def folder_of(pid):
+    buf = ctypes.create_string_buffer(2352)  # proc_vnodepathinfo: 152 bytes of details, then the folder
+    size = _libc.proc_pidinfo(pid, 9, ctypes.c_uint64(0), buf, ctypes.sizeof(buf))
+    return buf.raw[152:1176].split(b"\0")[0].decode(errors="replace") if size > 0 else ""
+
+
+def my_dev_servers():
+    servers = find_dev_servers(my_processes())
+    only = os.environ.get("RAMQ_GUARD_ONLY")  # tests: touch only the children of this process
+    if only or os.environ.get("RAMQ_FAKE_AVAILABLE"):
+        servers = [p for p in servers if p in tree(int(only or 0))[1:]]
+    return servers
+
+
+def stop_biggest_dev_server():
+    sized = [(sum(footprint(p) for p in tree(pid)) / GB, pid) for pid in my_dev_servers()]
+    used, pid = max(sized, default=(0, 0))
+    if used < GUARD_MIN_GB:
+        return None
+    folder, free = folder_of(pid), available_gb()
+    stop_pids(tree(pid))
+    return {"label": "dev server", "repo": folder, "peak_gb": round(used, 1),
+            "stopped": "only %.1f GB of memory was left on the Mac" % free}
+
+
+def beat(stop_at=None):
+    """The guard's sign of life. The views read from it when a dev server is about to be stopped."""
+    try:
+        os.close(open_state())
+        write_json(os.path.join(STATE, "guard"), {"pid": os.getpid(), "stop_at": stop_at})
+    except OSError as e:  # such as a full disk: the guard must still do its work
+        say("cannot write the sign of life: %s" % e)
+
+
+def guard():
+    seen = ["pid %d in %s" % (pid, folder_of(pid)) for pid in find_dev_servers(my_processes())]
+    say("%s the guard started. Dev servers now: %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), ", ".join(seen) or "none"))
+    low_since = None
+    last_beat = stopped = 0
+    while True:
+        time.sleep(1)
+        now = time.time()
+        try:
+            critical = memory_critical()
+            if now - last_beat > 10 or critical != bool(low_since):
+                low_since = now if critical and not low_since else low_since if critical else None
+                beat(max(low_since + GUARD_AFTER_S, stopped + GUARD_PAUSE_S) if critical else None)
+                last_beat = now
+            if not critical or now - low_since < GUARD_AFTER_S or now - stopped < GUARD_PAUSE_S:
+                continue
+            entry = stop_biggest_dev_server()
+            stopped = time.time()
+            last_beat = 0
+            if entry:
+                say("%s stopped the dev server in %s, which used %.1f GB: %s." % (
+                    time.strftime("%Y-%m-%d %H:%M:%S"), entry["repo"], entry["peak_gb"], entry["stopped"]))
+                Queue.log(**entry)
+        except (OSError, ValueError) as e:
+            say("the guard goes on after an error: %s" % e)
+
+
+def guard_is_on():
+    try:
+        return time.time() - os.path.getmtime(os.path.join(STATE, "guard")) < 40
+    except OSError:
+        return False
+
+
+# --------------------------------------------------------------------------- hooks and status
+
+def hook(client):
+    raw = sys.stdin.read()
+    if not HINT.search(raw):
+        return 0
+    call = json.loads(raw)
+    given = call.get("tool_input") or {}
+    command = given.get("command")
+    if call.get("tool_name") != "Bash" or not isinstance(command, str):
+        return 0
+    changed = rewrite(command, SELF)
+    if changed == command:
+        return 0
+    out = {"hookEventName": "PreToolUse"}
+    if client == "codex":
+        out["permissionDecision"] = "deny"
+        out["permissionDecisionReason"] = (
+            "This Mac runs heavy commands through one memory queue. Run this instead, and let it wait:\n" + changed)
+    else:
+        out["updatedInput"] = dict(given, command=changed)
+        if not given.get("run_in_background"):
+            out["updatedInput"]["timeout"] = CLAUDE_TIMEOUT_MS
+    print(json.dumps({"hookSpecificOutput": out}))
+    return 0
+
+
+def is_ours(entry):
+    return any(str(h.get("command", "")).startswith(shlex.quote(SELF)) for h in entry.get("hooks", []))
+
+
+def connect(client, on=True):
+    """Adds the hook to the settings of Claude Code or Codex, or takes it out. The rest of the file stays the same."""
+    if client == "claude":
+        path = os.path.join(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude"), "settings.json")
+    elif client == "codex":
+        path = os.path.join(os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex"), "hooks.json")
+    else:
+        say("choose claude or codex")
+        return 2
+    path = os.path.realpath(path)
+    try:
+        with open(path) as f:
+            old = f.read()
+    except FileNotFoundError:
+        old = ""
+    try:
+        data = json.loads(old or "{}")
+        entries = data.setdefault("hooks", {}).setdefault("PreToolUse", [])
+        kept = [e for e in entries if not is_ours(e)]
+        env = data.setdefault("env", {}) if client == "claude" else {}
+        waits = env.get("BASH_MAX_TIMEOUT_MS")
+    except (ValueError, AttributeError, TypeError):
+        say("%s is not in the expected format. Nothing was changed." % path)
+        return 1
+    if on:
+        hook = {"type": "command", "command": "%s --hook %s" % (shlex.quote(SELF), client), "timeout": 10}
+        kept.append({"matcher": "Bash" if client == "claude" else "^Bash$", "hooks": [hook]})
+        if client == "claude" and not waits:
+            env["BASH_MAX_TIMEOUT_MS"] = str(CLAUDE_TIMEOUT_MS)
+    elif waits == str(CLAUDE_TIMEOUT_MS):
+        del env["BASH_MAX_TIMEOUT_MS"]
+    data["hooks"]["PreToolUse"] = kept
+    if not kept:
+        del data["hooks"]["PreToolUse"]
+    for key in ("hooks", "env"):
+        if key in data and not data[key]:
+            del data[key]
+    if data == json.loads(old or "{}"):
+        print("%s is already %s. Nothing was changed." % (path, "connected" if on else "disconnected"))
+        return 0
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    if old and on:
+        with open(path + ".before-ram-queue", "w") as f:
+            f.write(old)
+        shutil.copymode(path, path + ".before-ram-queue")
+    with open(path + ".new", "w") as f:
+        f.write(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+    if old:
+        shutil.copymode(path, path + ".new")
+    os.replace(path + ".new", path)
+    print("%s %s" % ("Added the hook to" if on else "Took the hook out of", path))
+    if on and client == "codex":
+        print("Now open Codex, type /hooks and approve it. Codex skips the hook until you do.")
+    if on and client == "claude":
+        print("Restart the Claude Code sessions that are open.")
+        if waits and str(waits).isdigit() and int(waits) < CLAUDE_TIMEOUT_MS:
+            print("Your BASH_MAX_TIMEOUT_MS is %s, so Claude Code stops waiting after %s." % (waits, duration(int(waits) / 1000)))
+    return 0
+
+
+def status():
+    print("Available memory: %.1f of %.0f GB" % (available_gb(), TOTAL_GB))
+    print("The dev server guard is %s." % ("on" if guard_is_on() else "off"))
+    rows = tickets(clean=False) if os.path.isdir(STATE) else []
+    for _, d in rows:
+        since = time.time() - d.get("started", d["since"])
+        print("%-8s %-20s %-18s %4d s   %.1f GB now, about %.1f GB expected   pid %d" % (
+            d["state"], d["label"], os.path.basename(d["repo"]), since, d["used"], d["need"], d["pid"]))
+    if not rows:
+        print("Nothing is running or waiting.")
+    return 0
+
+
+# --------------------------------------------------------------------------- views for people
+
+NAMES = {"tsc": "Type-check", "eslint": "Lint", "vitest": "Tests", "playwright": "Playwright tests",
+         "build": "Build", "next": "Next build", "dev": "Dev server", "xcodebuild": "Xcode build", "swift": "Swift build",
+         "cargo": "Cargo build"}
+
+
+def display_name(label):
+    first = re.match(r"[\w-]*", label)[0]
+    rest = label[len(first):].strip(" :")
+    if first not in NAMES:
+        return label
+    if first in ("dev", "next") or rest in (".", "test"):
+        rest = ""
+    return NAMES[first] + (" (%s)" % rest.replace("files", "single files") if rest else "")
+
+
+def gb(n):
+    return ("%.1f" if n < 9.95 else "%.0f") % n + " GB"
+
+
+def duration(s):
+    s = max(0, round(s))
+    if s < 90:
+        return "%d s" % s
+    return "%d min" % round(s / 60) if s < 5400 else "%d h" % round(s / 3600) if s < 129600 else "%d d" % round(s / 86400)
+
+
+class Views:
+    """Collects what the live views show. It only reads: it starts, stops and changes nothing."""
+
+    def __init__(self):
+        self.total = TOTAL_GB
+        self.log_seen, self.log = None, []
+        self.servers_at, self.servers = 0, []
+
+    def read_log(self):
+        path = os.path.join(STATE, "log.jsonl")
+        try:
+            seen = os.stat(path).st_mtime_ns
+            if seen != self.log_seen:
+                with open(path) as f:
+                    self.log = [json.loads(line) for line in f.readlines()[-400:] if line.endswith("}\n")]
+                self.log_seen = seen
+        except (OSError, ValueError):
+            pass
+        return self.log
+
+    def usual(self, label, repo):
+        """How long this command usually runs: the middle of its last runs that ended by themselves."""
+        runs = [e["ran_s"] for e in self.log
+                if e["label"] == label and e["repo"] == repo and not e["stopped"] and e.get("exit") in (0, 1, 2)][-5:]
+        return sorted(runs)[len(runs) // 2] if runs else None
+
+    def dev_servers(self, now):
+        if now - self.servers_at > 10:
+            self.servers = [(pid, os.path.basename(folder_of(pid))) for pid in my_dev_servers()]
+            self.servers_at = now
+        sized = [{"repo": repo, "gb": sum(footprint(p) for p in tree(pid)) / GB} for pid, repo in self.servers]
+        return sorted((d for d in sized if d["gb"]), key=lambda d: -d["gb"])
+
+    def snapshot(self):
+        now = time.time()
+        log = self.read_log()
+        rows = [d for _, d in (tickets(clean=False) if os.path.isdir(STATE) else []) if d]
+        running, waiting = [], []
+        for d in rows:
+            repo = os.path.basename(d["repo"])
+            row = {"id": str(d["pid"]), "name": display_name(d["label"]), "repo": repo}
+            if d["state"] == "running":
+                usual, ran = self.usual(d["label"], repo), now - d["started"]
+                left = usual - ran if usual else None
+                running.append(dict(row, gb=d["used"], share=min(1, ran / usual) if usual else None, note=(
+                    "for " + duration(ran) if left is None else
+                    "about %s left" % duration(left) if left >= 1 else "longer than usual")))
+            else:
+                waiting.append(dict(row, gb=d["need"], note="Needs about %s, waiting for %s" % (gb(d["need"]), duration(now - d["since"])),
+                                    place="next" if not waiting else "#%d in line" % (len(waiting) + 1)))
+        recent = []
+        for e in log[-6:][::-1]:
+            at = time.mktime(time.strptime(e["at"], "%Y-%m-%d %H:%M:%S"))
+            kind = ("server" if e["label"] == "dev server" else "gave_up" if e["stopped"] == GAVE_UP else
+                    "stopped" if e["stopped"] else "ok" if e["exit"] == 0 else "error")
+            recent.append({
+                "id": "%s %s %s" % (e["at"], e["label"], e["repo"]), "at": at, "kind": kind,
+                "name": display_name(e["label"]), "repo": os.path.basename(e["repo"]), "ago": duration(now - at) + " ago",
+                "note": {"server": "Stopped, it used %s" % gb(e["peak_gb"]),
+                         "gave_up": "Did not run, it waited for %s" % duration(e.get("waited_s", 0)),
+                         "stopped": "Stopped because of memory", "ok": "Took %s" % duration(e.get("ran_s", 0)),
+                         "error": "Took %s, ended with an error" % duration(e.get("ran_s", 0))}[kind]})
+        free, servers = available_gb(), self.dev_servers(now)
+        used = max(0, self.total - free)
+        # A footprint also counts memory in swap, so the parts can add up to more than what is in use.
+        queue_gb, server_gb = sum(r["gb"] for r in running), sum(d["gb"] for d in servers)
+        shrink = min(1, used / (queue_gb + server_gb)) if queue_gb + server_gb else 1
+        queue_gb, server_gb = queue_gb * shrink, server_gb * shrink
+        on = guard_is_on()
+        beat_data = read_json(os.path.join(STATE, "guard"), {})
+        stop_at = beat_data.get("stop_at") if on and isinstance(beat_data, dict) else None
+        critical = memory_critical()
+        warning = None
+        if critical:
+            target = servers[0] if servers and servers[0]["gb"] >= GUARD_MIN_GB else None
+            warning = {"name": "Dev server" if target else "Memory is critically low", "repo": target["repo"] if target else "",
+                       "note": "It uses " + gb(target["gb"]) if target else "No big dev server to stop",
+                       "place": "stops in " + duration(stop_at - now) if target and stop_at and stop_at > now else
+                       "stopping" if target and on else ""}
+        return {
+            "state": "critical" if critical else "waiting" if waiting else "calm",
+            "title": gb(free) + (" · %d waiting" % len(waiting) if waiting else ""),
+            "free": "%s of %.0f GB available" % (gb(free)[:-3], self.total),
+            "parts": [{"name": "Apps", "share": (used - queue_gb - server_gb) / self.total, "text": gb(used - queue_gb - server_gb)},
+                      {"name": "Commands", "share": queue_gb / self.total, "text": gb(queue_gb)},
+                      {"name": "Dev servers", "share": server_gb / self.total, "text": gb(server_gb)}],
+            "warning": warning, "running": running, "waiting": waiting, "recent": recent, "guard": on}
+
+
+def stream_json():
+    views = Views()
+    while True:
+        try:
+            sys.stdout.write(json.dumps(views.snapshot()) + "\n")
+            sys.stdout.flush()
+        except BrokenPipeError:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), 1)  # the menu bar app is gone
+            return 0
+        time.sleep(1)
+
+
+def draw(s, width):
+    """The snapshot as lines for a terminal."""
+    width = max(30, min(width, 88))
+    paint = {"calm": "32", "waiting": "33", "critical": "31"}[s["state"]]
+
+    def color(code, text):
+        return "\033[%sm%s\033[0m" % (code, text)
+
+    def row(code, sign, r, right):
+        name, repo = r["name"], r["repo"]
+        gap = width - 4 - len(name) - len(repo) - len(right)
+        if gap < 1:
+            repo, gap = repo[:max(0, len(repo) + gap - 1)], 1
+            name = name[:width - 5 - len(repo) - len(right)]
+        return [" %s %s %s%s%s" % (color(code, sign), name, color("2", repo), " " * gap, right)]
+
+    def note(text):
+        return "   " + color("2", text if len(text) <= width - 3 else text[:width - 4] + "…")
+
+    lines = [color("1", "Memory") + " " * (width - 6 - len(s["free"])) + color(paint, s["free"])]
+    bar, key, filled = "", [], 0
+    for part, code in zip(s["parts"], ("37", "34", "35")):
+        n = min(width - filled, round(part["share"] * width))
+        filled += n
+        bar += color(code, "█" * n)
+        key.append((color(code, "█"), " %s %s" % (part["name"], part["text"])))
+    one_line = sum(len(text) + 3 for _, text in key) - 2 <= width
+    lines += [bar + color("2", "░" * (width - filled)), *("  " if one_line else "\n").join(a + b for a, b in key).split("\n"), ""]
+    if s["warning"]:
+        lines += row("31", "!", s["warning"], s["warning"]["place"]) + [note(s["warning"]["note"])]
+    for r in s["running"]:
+        lines += row("34", "▶", r, r["note"])
+        if r["share"] is not None:
+            n = round(r["share"] * 20)
+            lines.append("   " + color("34", "━" * n) + color("2", "━" * (20 - n) + " " + gb(r["gb"])))
+        else:
+            lines.append(note(gb(r["gb"])))
+    for r in s["waiting"]:
+        lines += row("33", "…", r, r["place"]) + [note(r["note"])]
+    if not (s["warning"] or s["running"] or s["waiting"]):
+        lines += ["Nothing is running or waiting."]
+    if s["recent"] and not s["waiting"]:
+        lines += ["", color("2", "Recent")]
+        for r in s["recent"][:3]:
+            code, sign = {"ok": ("32", "✓"), "error": ("33", "✓")}.get(r["kind"], ("31", "✕"))
+            lines += row(code, sign, r, r["ago"]) + [note(r["note"])]
+    return lines + ["", "The dev server guard is %s." % ("on" if s["guard"] else "off")]
+
+
+def watch():
+    sys.stdout.reconfigure(encoding="utf-8")
+    views = Views()
+    if not sys.stdout.isatty():
+        print(re.sub(r"\033\[\d+m", "", "\n".join(draw(views.snapshot(), 80))))
+        return 0
+    for s in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(s, lambda num, _: sys.exit(128 + num))
+    signal.signal(signal.SIGINT, signal.default_int_handler)  # it can be off when a script starts this
+    sys.stdout.write("\033[?1049h\033[?25l")
+    try:
+        while True:
+            size = shutil.get_terminal_size()
+            lines = draw(views.snapshot(), size.columns - 1) + ["\033[2mPress Ctrl-C to close.\033[0m"]
+            sys.stdout.write("\033[H" + "\033[K\n".join(lines[:size.lines - 1]) + "\033[K\033[J")
+            sys.stdout.flush()
+            time.sleep(1)
+    except KeyboardInterrupt:
+        return 0
+    finally:
+        sys.stdout.write("\033[?25h\033[?1049l")
+        sys.stdout.flush()
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__)
+        return 0
+    if argv[0] == "--hook":
+        return hook(argv[1])
+    if argv[0] in ("--connect", "--disconnect"):
+        return connect(argv[1] if len(argv) > 1 else "", argv[0] == "--connect")
+    if argv[0] == "--guard":
+        return guard()
+    if argv[0] == "--watch":
+        return watch()
+    if argv[0] == "--json":
+        return stream_json()
+    if argv[0] == "--status":
+        return status()
+    if argv[0] == "--log":
+        try:
+            with open(os.path.join(STATE, "log.jsonl")) as f:
+                sys.stdout.writelines(f.readlines()[-int(argv[1]) if len(argv) > 1 else -20:])
+        except OSError:
+            print("Nothing has finished yet.")
+        return 0
+    return run(argv[1:] if argv[0] == "--" else argv)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
