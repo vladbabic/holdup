@@ -1546,6 +1546,61 @@ def duration(s):
     return "%d min" % round(s / 60) if s < 5400 else "%d h" % round(s / 3600) if s < 129600 else "%d d" % round(s / 86400)
 
 
+# A program that belongs to macOS. The apps that come with it, such as Safari and Mail, count as apps.
+MACOS = re.compile(r"/System/(?!(Volumes/Preboot/)?(Cryptexes/App/System/)?Applications/)|/usr/(?!local/)|/s?bin/|/Library/Apple/|(/private)?/var/run/")
+
+
+def responsible_for(pid):
+    """The app that a process works for, as Activity Monitor groups them. A web page of Safari is a macOS program."""
+    try:
+        return _libc.responsibility_get_pid_responsible_for_pid(pid)
+    except AttributeError:
+        return pid
+
+
+def others_gb():
+    """The memory of the processes of other users, most of them root. Only programs such as top may read it."""
+    if os.environ.get("HOLDUP_FAKE_AVAILABLE"):
+        return 0
+    try:
+        out = subprocess.run(["/usr/bin/top", "-l", "1", "-stats", "uid,mem"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return 0
+    found = re.findall(r"^ *(\d+) +([\d.]+)([BKMG])", out.decode(errors="replace"), re.M)
+    return sum(float(n) * {"B": 1, "K": 2 ** 10, "M": 2 ** 20, "G": 2 ** 30}[unit] for uid, n, unit in found if int(uid) != os.getuid()) / GB
+
+
+class Parts:
+    """Splits the used memory into macOS, the apps and the dev processes."""
+
+    def __init__(self):
+        self.apps = self.macos = self.others = self.looked = self.others_at = 0
+
+    def look(self, now, elsewhere):
+        """`elsewhere` are the top processes of what is counted elsewhere: dev processes and queued commands."""
+        if now - self.others_at > 300:  # these change slowly, and top takes a third of a second
+            self.others, self.others_at = others_gb(), now
+        if now - self.looked > 10:
+            rows, skip = my_processes(), {p for top in elsewhere for p in tree(top)}
+            self.apps = self.macos = 0
+            for pid, (_, command) in rows.items():
+                if pid in skip:
+                    continue
+                if MACOS.match(rows.get(responsible_for(pid), (0, command))[1]):
+                    self.macos += footprint(pid) / GB
+                else:
+                    self.apps += footprint(pid) / GB
+            self.looked = now
+
+    def split(self, used, queue_gb, dev_gb):
+        """(macOS, apps, dev) in GB, which add up to what is used without the queue. macOS compresses memory and moves some
+        to swap, so the processes add up to more than what is in use. All of them shrink by the same part to fit into it."""
+        locked = vm_statistics()[3] * os.sysconf("SC_PAGE_SIZE") / GB  # by macOS itself, and never compressed
+        sizes = self.macos + self.others + self.apps + dev_gb
+        shrink = min(1, max(0, used - queue_gb - locked) / sizes) if sizes else 1
+        return used - queue_gb - (self.apps + dev_gb) * shrink, self.apps * shrink, dev_gb * shrink
+
+
 class Views:
     """Collects what the live views show. It starts, stops and changes nothing in the queue."""
 
@@ -1553,7 +1608,7 @@ class Views:
         self.total = TOTAL_GB
         self.log_seen, self.log = None, []
         self.servers_at, self.servers = 0, []
-        self.swap, self.dev = Swap(), DevProcesses()
+        self.swap, self.dev, self.parts = Swap(), DevProcesses(), Parts()
 
     def read_log(self):
         if not state_is_ours():
@@ -1617,19 +1672,18 @@ class Views:
                          "stopped": "Stopped because of memory", "ok": "Took %s" % duration(e.get("ran_s", 0)),
                          "error": "Took %s, ended with an error" % duration(e.get("ran_s", 0))}[kind]
                 + (". Freed %s that it left behind" % gb(e["freed_gb"]) if e.get("freed_gb") else "")})
-        free, servers = available_gb(), self.dev_servers(now)
+        free, dev = available_gb(), self.dev.rows(now)
         used = max(0, self.total - free)
-        # A footprint also counts memory in swap, so the parts can add up to more than what is in use.
-        queue_gb, server_gb = sum(r["gb"] for r in running), sum(d["gb"] for d in servers)
-        shrink = min(1, used / (queue_gb + server_gb)) if queue_gb + server_gb else 1
-        queue_gb, server_gb = queue_gb * shrink, server_gb * shrink
+        queue_gb = min(used, sum(r["gb"] for r in running))
+        self.parts.look(now, list(self.dev.found) + [d["pid"] for d in busy])
+        macos_gb, apps_gb, dev_gb = self.parts.split(used, queue_gb, sum(d["gb"] for d in dev))
         on = guard_is_on()
         beat_data = read_json(os.path.join(STATE, "guard"), {})
         stop_at = beat_data.get("stop_at") if on and isinstance(beat_data, dict) else None
         critical = memory_critical()
         warning = None
         if critical:
-            target = beat_data.get("target") if stop_at else None
+            target, servers = beat_data.get("target") if stop_at else None, self.dev_servers(now)
             target = target or (dict(servers[0], name="Dev server") if servers and servers[0]["gb"] >= GUARD_MIN_GB else None)
             warning = {"name": target["name"] if target else "Memory is critically low", "repo": target["repo"] if target else "",
                        "gb": target["gb"] if target else None, "note": "It uses " + gb(target["gb"]) if target else "No big dev server to stop",
@@ -1641,10 +1695,9 @@ class Views:
             "swap": swap_line(swap_used_gb(), swapping), "swapping": swapping,
             "free": "%s of %.0f GB available" % (gb(free)[:-3], self.total),
             "total": self.total, "available": free, "room": max(0, room_gb(busy)),
-            "parts": [{"name": "Apps", "share": (used - queue_gb - server_gb) / self.total, "text": gb(used - queue_gb - server_gb)},
-                      {"name": "Commands", "share": queue_gb / self.total, "text": gb(queue_gb)},
-                      {"name": "Dev servers", "share": server_gb / self.total, "text": gb(server_gb)}],
-            "warning": warning, "running": running, "waiting": waiting, "dev": self.dev.rows(now), "recent": recent, "guard": on}
+            "parts": [{"name": name, "share": size / self.total, "text": gb(size)} for name, size in
+                      (("macOS", macos_gb), ("Apps", apps_gb), ("Dev", dev_gb), ("Commands", queue_gb))],
+            "warning": warning, "running": running, "waiting": waiting, "dev": dev, "recent": recent, "guard": on}
 
 
 def stream_json():
@@ -1680,7 +1733,7 @@ def draw(s, width):
 
     lines = [color("1", "Memory") + " " * (width - 6 - len(s["free"])) + color(paint, s["free"])]
     bar, key, filled = "", [], 0
-    for part, code in zip(s["parts"], ("37", "34", "35")):
+    for part, code in zip(s["parts"], ("90", "37", "33", "34")):
         n = min(width - filled, round(part["share"] * width))
         filled += n
         bar += color(code, "█" * n)

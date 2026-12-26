@@ -206,6 +206,37 @@ class Shown(unittest.TestCase):
             with mock.patch.object(holdup, "swap_written_gb", return_value=562), mock.patch.object(holdup, "STATE", "/no/such/folder"):
                 self.assertEqual([swap.look(1902), holdup.Swap().look(1902)], [True, False])
 
+    def test_what_belongs_to_macos(self):
+        for command, macos in (
+                ("/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder", True), ("/usr/libexec/replayd", True), ("/sbin/launchd", True),
+                ("/private/var/run/com.apple.security.cryptexd/mnt/x", True), ("/Library/Apple/System/Library/x", True),
+                ("/System/Applications/Mail.app/Contents/MacOS/Mail", False), ("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", False),
+                ("/System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app/Contents/MacOS/Safari", False),
+                ("/usr/local/bin/node a.js", False), ("/opt/homebrew/bin/redis-server", False), ("node /r/server.js", False)):
+            with self.subTest(command):
+                self.assertEqual(bool(holdup.MACOS.match(command)), macos)
+
+    def test_parts_add_up_to_what_is_used(self):
+        parts, page = holdup.Parts(), os.sysconf("SC_PAGE_SIZE")
+        parts.macos, parts.others, parts.apps = 4, 4, 8
+        with mock.patch.object(holdup, "vm_statistics", return_value=[0, 0, 0, 4 * holdup.GB // page]):
+            for used, queue, sizes in ((20, 2, (9.6, 5.6, 2.8)),  # 20 GB of processes in 14 GB, because macOS compresses them
+                                       (40, 2, (26, 8, 4)),  # there is room for all of them, and macOS uses the rest
+                                       (3, 1, (2, 0, 0))):  # less than macOS holds on to, which only made-up numbers can be
+                with self.subTest(used):
+                    for got, size in zip(parts.split(used, queue, 4), sizes):
+                        self.assertAlmostEqual(got, size)
+
+    def test_parts_of_this_mac(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(holdup, "STATE", d):
+            shot = holdup.Views().snapshot()
+        sizes = {p["name"]: p["share"] * shot["total"] for p in shot["parts"]}
+        self.assertEqual(list(sizes), ["macOS", "Apps", "Dev", "Commands"])
+        self.assertAlmostEqual(sum(sizes.values()), shot["total"] - shot["available"], places=3)
+        self.assertGreater(sizes["macOS"], 1)
+        self.assertGreaterEqual(min(sizes.values()), 0)
+        self.assertGreater(holdup.others_gb(), 0.2)  # WindowServer and others
+
     def test_swap_line(self):
         self.assertEqual([holdup.swap_line(*x) for x in ((0, False), (1.7, False), (2.4, True), (None, False), (None, True))],
                          [None, "1.7 GB in swap, left from earlier", "Swapping now, 2.4 GB in swap", None, "Swapping now"])

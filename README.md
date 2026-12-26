@@ -4,7 +4,7 @@ When several coding agents run type-checks, tests and builds at the same time, a
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/waiting.png">
-  <img src="docs/waiting-light.png" width="384" alt="The menu bar app: a grid of dots shows how full the memory is. A type-check and tests run, another type-check and lint wait for memory">
+  <img src="docs/waiting-light.png" width="384" alt="The menu bar app: a grid of dots shows what fills the memory. A type-check and tests run, another type-check and lint wait for memory, and an unused simulator can be stopped">
 </picture>
 
 ## What it does
@@ -56,7 +56,17 @@ You don't have to change how you work. When a command waits, the agent sees a me
 [holdup] waiting for memory: 2 running, 15 of 19 GB taken, this one needs about 10 GB. This is normal, do not start the command another way.
 ```
 
-In the menu bar app, the grid is the whole memory of your Mac. Each running command has a block as big as the memory it is expected to need, and the block fills up while the command runs. The amber dots below are the next command: the bright ones are memory that it can have already, the others are what it still waits for. Hold the pointer over a line to see more about it.
+In the menu bar app, the grid is the whole memory of your Mac. From left to right:
+
+- **macOS:** the system and its background services. You can't free this.
+- **Apps:** your apps, and the coding agents.
+- **Dev processes:** what is in the list with the same name below. The amber part can probably be closed.
+- **Running commands:** each one has a block as big as the memory it is expected to need, and the block fills up while the command runs.
+- **Free:** what new commands can get.
+
+The first three are measured every 10 seconds. macOS compresses memory, so a dev process can take less room in the grid than the list says.
+
+The amber dots below the grid are the next command: the bright ones are memory that it can have already, the others are what it still waits for. Hold the pointer over a line to see more about it.
 
 Below the available memory, the app shows how much is in swap, which is memory that macOS moved to the disk. "Left from earlier" is normal: macOS leaves data there long after memory is free again. When the Mac writes more to swap, the line says "Swapping now" and the menu bar shows a yellow label. Your Mac is then short of memory and gets slow, so Holdup starts no new command until 30 seconds after it stops.
 

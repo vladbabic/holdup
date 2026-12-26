@@ -7,7 +7,7 @@ import SwiftUI
 import UserNotifications
 
 struct Snapshot: Decodable {
-    struct Part: Decodable { let share: Double }
+    struct Part: Decodable { let name: String; let share: Double }
     struct Warning: Decodable { let name, repo, note, place: String; let gb: Double? }
     struct Running: Decodable, Identifiable { let id, name, repo, note: String; let gb, holds: Double; let left, share: Double? }
     struct Waiting: Decodable, Identifiable { let id, name, repo, note, place: String; let gb: Double; let missing: Double?; let why: String? }
@@ -51,7 +51,7 @@ struct Palette {
 
 // MARK: - The grid
 
-/// Memory as 64 columns of dots. Every block starts at a new column, and "Apps" gets what the others leave.
+/// Memory as 64 columns of dots. Every block starts at a new column, and "macOS" gets what the others leave.
 struct Grid {
     struct Block {
         let names: [String]  // the longest one that fits is shown
@@ -59,6 +59,7 @@ struct Grid {
         let opacity: Double
         var columns: Int
         var command = false
+        var colored = false  // the name has the color of the dots
         var share: Double?  // how far a command is, if that is known
     }
     static let columns = 64, rows = 14, step = 5.0
@@ -68,12 +69,18 @@ struct Grid {
     init(_ s: Snapshot, hues: [String: Int], colors: Palette) {
         let size = { (gb: Double) in max(1, Int((gb / s.total * Double(Self.columns)).rounded())) }
         let target = s.warning.flatMap { w in w.gb.map { (name: w.name, gb: $0) } }
-        var servers = s.parts.count > 2 ? s.parts[2].share * s.total : 0
-        if let target, target.name == "Dev server" { servers -= target.gb }
+        let part = { (name: String) in (s.parts.first { $0.name == name }?.share ?? 0) * s.total }
+        // What the guard is about to stop has a red block of its own.
+        let others = s.dev.filter { $0.name != s.warning?.name || $0.repo != s.warning?.repo }, all = others.reduce(0) { $0 + $1.gb }
+        let dev = max(0, part("Dev") - (target?.gb ?? 0))
+        let closable = all > 0 ? dev * others.filter(\.close).reduce(0) { $0 + $1.gb } / all : 0
 
-        var found: [Block] = []
-        if servers > 0.2 {
-            found.append(Block(names: ["Dev servers", "Servers", "Dev"], color: colors.text, opacity: 0.62, columns: size(servers)))
+        var found = [Block(names: ["Apps"], color: colors.text, opacity: 0.42, columns: size(part("Apps")))]
+        if dev - closable > 0.2 {
+            found.append(Block(names: ["Dev processes", "Dev"], color: colors.text, opacity: 0.72, columns: size(dev - closable)))
+        }
+        if closable > 0.2 {  // amber, the same as in the list
+            found.append(Block(names: ["To free up", "Dev"], color: colors.amber, opacity: 0.85, columns: size(closable), colored: true))
         }
         // What ends first is next to the free memory.
         for r in s.running.sorted(by: { ($0.left ?? .infinity, $0.id) > ($1.left ?? .infinity, $1.id) }) {
@@ -89,8 +96,8 @@ struct Grid {
               let big = found.indices.max(by: { found[$0].columns < found[$1].columns }), found[big].columns > 1 {
             found[big].columns -= 1
         }
-        let apps = max(0, Self.columns - found.reduce(0) { $0 + $1.columns })
-        blocks = [Block(names: ["Apps"], color: colors.text, opacity: 0.34, columns: apps)] + found
+        let rest = max(0, Self.columns - found.reduce(0) { $0 + $1.columns })
+        blocks = [Block(names: ["macOS"], color: colors.text, opacity: 0.24, columns: rest)] + found
 
         let next = s.waiting.first, missing = next?.missing ?? 0
         need = next.map { min(Self.columns, size($0.gb)) } ?? 0
@@ -112,7 +119,7 @@ struct Grid {
         for block in blocks {
             let width = min(block.columns, Self.columns - start)
             for name in block.names {
-                let label = canvas.resolve(Text(name).font(.system(size: 11)).foregroundStyle(block.command ? block.color : colors.dim))
+                let label = canvas.resolve(Text(name).font(.system(size: 11)).foregroundStyle(block.command || block.colored ? block.color : colors.dim))
                 guard label.measure(in: CGSize(width: 400, height: 20)).width <= Double(width) * Self.step - 3 else { continue }
                 canvas.draw(label, at: CGPoint(x: Double(start) * Self.step + 0.8, y: -2), anchor: .topLeading)
                 break
