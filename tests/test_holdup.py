@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import termios
+import threading
 import time
 import unittest
 from unittest import mock
@@ -170,10 +171,49 @@ class Shown(unittest.TestCase):
                             ("next build", "Next build"), ("knip", "knip"), ("dev server", "Dev server")):
             self.assertEqual(holdup.display_name(label), name)
 
+    def test_swapping_now(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(holdup, "STATE", d):
+            swap = holdup.Swap()
+            for now, written, swapping in (
+                    (1000, 500, False),  # what was written before does not count
+                    (1010, 500.05, False),  # macOS always writes a little
+                    (1020, 500.8, True), (1039, 500.8, True), (1051, 500.8, False),
+                    (1900, 560, False)):  # nobody looked for a while, such as when the Mac was asleep
+                with self.subTest(now), mock.patch.object(holdup, "swap_written_gb", return_value=written):
+                    self.assertEqual(swap.look(now), swapping)
+            with mock.patch.object(holdup, "swap_written_gb", return_value=561):
+                self.assertTrue(holdup.Swap().look(1901))  # a new command knows what the others saw
+            with mock.patch.object(holdup, "swap_written_gb", return_value=562), mock.patch.object(holdup, "STATE", "/no/such/folder"):
+                self.assertEqual([swap.look(1902), holdup.Swap().look(1902)], [True, False])
+
+    def test_swap_line(self):
+        self.assertEqual([holdup.swap_line(*x) for x in ((0, False), (1.7, False), (2.4, True), (None, False), (None, True))],
+                         [None, "1.7 GB in swap, left from earlier", "Swapping now, 2.4 GB in swap", None, "Swapping now"])
+
+    def test_swap_is_what_macos_says(self):
+        said = subprocess.run(["/usr/sbin/sysctl", "-n", "vm.swapusage"], stdout=subprocess.PIPE).stdout.decode()
+        self.assertAlmostEqual(holdup.swap_used_gb(), float(re.search(r"used = ([\d.]+)M", said)[1]) / 1024, delta=0.5)
+        said = subprocess.run(["/usr/bin/vm_stat"], stdout=subprocess.PIPE).stdout.decode()
+        page, pages = (int(re.search(p, said)[1]) for p in (r"page size of (\d+)", r"Swapouts:\s+(\d+)"))
+        self.assertAlmostEqual(holdup.swap_written_gb(), page * pages / holdup.GB, delta=0.5)
+
+    def test_swapping_shows_in_the_menu_bar(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(holdup, "STATE", d), mock.patch.object(holdup, "available_gb", return_value=5), \
+                mock.patch.object(holdup, "swap_used_gb", return_value=2), mock.patch.object(holdup, "swap_written_gb", side_effect=[7, 8, 9]), \
+                mock.patch.object(holdup, "pressure_critical", side_effect=[False, False, True]):
+            v = holdup.Views()
+            shots = [v.snapshot() for _ in range(3)]
+        self.assertEqual([(s["state"], s["title"], s["swapping"]) for s in shots],
+                         [("calm", "5.0 GB", False), ("swapping", "5.0 GB · swapping", True), ("critical", "5.0 GB · swapping", True)])
+        for s in shots:
+            self.assertIn(s["swap"], [re.sub(r"\033\[\d+m", "", line) for line in holdup.draw(s, 60)])
+
     def test_terminal_view_fits_a_narrow_window(self):
         long = {"id": "1", "name": "Type-check (single files)", "repo": "a-long-name-of-a-worktree-2a5183", "kind": "error",
                 "note": "Took 25 min, ended with an error, and some more text", "place": "#12 in line", "ago": "25 min ago"}
-        shot = {"state": "critical", "free": "0.8 of 32 GB available", "guard": False, "warning": long, "waiting": [], "recent": [long],
+        shot = {"dev": [dict(long, gb=1.5, close=True), dict(long, gb=0.2, close=False)],
+                "state": "critical", "free": "0.8 of 32 GB available", "swap": "Swapping now, 12 GB in swap", "swapping": True,
+                "guard": False, "warning": long, "waiting": [], "recent": [long],
                 "running": [dict(long, gb=11.4, share=0.5, note="longer than usual")],
                 "parts": [{"name": "Commands", "share": 0.33, "text": "11.4 GB"}] * 3}
         for width in (88, 60, 50):
@@ -650,6 +690,116 @@ class Guard(unittest.TestCase):
         self.assertEqual(near.wait(10), 0)
         self.assertIn("a command waited for memory", [e for e in self.logged() if e["label"] == "dev server"][0]["stopped"])
 
+    def test_finds_what_was_left_behind(self):
+        rows = {
+            10: (1, "node /r/node_modules/convex/bin/main.js dev"), 11: (10, "/r/convex-local-backend --port 3210"),
+            20: (1, "/bin/zsh -c npm run watch"), 21: (20, "npm run watch"), 22: (21, "node watch.js"),
+            30: (1, "/Library/Frameworks/Python3.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python serve.py"),
+            40: (1, "next-server (v16.4.6)"),
+            # none of these was left behind
+            50: (1, "node /r/service.js"),  # macOS runs it in the background
+            51: (1, "/Applications/Terminal.app/Contents/MacOS/Terminal"), 52: (51, "-zsh"), 53: (52, "node a.js"),
+            54: (1, "tmux new -s work"), 55: (54, "-zsh"), 56: (55, "node a.js"),
+            57: (1, "/bin/zsh -c claude"), 58: (57, "claude --resume"), 59: (58, "node mcp.js"),
+            60: (1, "node /opt/homebrew/bin/codex"), 61: (1, "/Users/x/Application Support/node/thing"),
+            62: (1, "/usr/bin/java -cp gradle.jar org.gradle.launcher.daemon.bootstrap.GradleDaemon"),
+            63: (1, "/usr/bin/python3 -I /Users/x/.holdup/holdup pnpm test"), 64: (63, "node /r/vitest.mjs"),
+            65: (1, "/bin/sh backup.sh"), 66: (65, "rsync a b"), 67: (1, "/usr/bin/log stream"),
+        }
+        self.assertEqual(holdup.find_leftovers(rows, {50, 51}), {10: [10, 11], 20: [20, 21, 22], 30: [30], 40: [40]})
+        self.assertEqual([holdup.dev_label(rows[p][1]) for p in (10, 22, 30, 40)], ["Convex", "node watch.js", "python serve.py", "next-server (v16.4.6)"])
+
+    def test_works_in_a_repo(self):
+        inside, outside = os.path.join(self.dir, "repo", "a", "b"), os.path.join(self.dir, "other")
+        os.makedirs(inside)
+        os.mkdir(outside)
+        self.assertFalse(holdup.in_a_repo(inside))
+        os.mkdir(os.path.join(self.dir, "repo", ".git"))
+        self.assertEqual([holdup.in_a_repo(f) for f in (inside, outside, "/", "", os.path.join(self.dir, "removed-worktree"))],
+                         [True, False, False, False, True])
+
+    def left_behind(self, mb=200):
+        """A node process in a repo, whose parent is gone."""
+        folder = os.path.join(self.dir, "shop")
+        os.makedirs(os.path.join(folder, ".git"))
+        with open(os.path.join(folder, "watch.js"), "w") as f:
+            f.write("const b = Buffer.alloc(%d * 1e6, 1); setInterval(() => b.length, 1000)" % mb)
+        out = subprocess.run(["/bin/sh", "-c", "node watch.js > /dev/null 2>&1 & echo $!"], cwd=folder, stdout=subprocess.PIPE).stdout
+        self.addCleanup(kill_if_alive, int(out))
+        end = time.time() + 10
+        while holdup.footprint(int(out)) < mb * 1e6:
+            self.assertLess(time.time(), end)
+            time.sleep(0.05)
+        return int(out)
+
+    def listed(self, **env):
+        env = dict(os.environ, HOLDUP_STATE=os.path.join(self.dir, "state"), HOLDUP_GUARD_ONLY=str(os.getpid()), **env)
+        os.makedirs(env["HOLDUP_STATE"], mode=0o700, exist_ok=True)
+        stream = subprocess.Popen([HOLDUP, "--json"], env=env, stdout=subprocess.PIPE)
+        shot = json.loads(stream.stdout.readline())
+        stream.stdout.close()
+        stream.wait(5)
+        return shot, lambda wanted: subprocess.run([HOLDUP, "--stop", wanted], env=env, stderr=subprocess.DEVNULL).returncode
+
+    def test_stops_what_was_left_behind_only_when_asked(self):
+        pid = self.left_behind()
+        server, child = self.server("web", 200)
+        shot, stop = self.listed(HOLDUP_GUARD_LEFTOVER=str(pid))
+        self.assertEqual([(d["name"], d["repo"], d["close"], d["unused"]) for d in shot["dev"]],
+                         [("node watch.js", "shop", True, False), ("Dev server", "web", False, False)])
+        self.assertRegex(shot["dev"][0]["note"], r"^Left behind, running for \d+ s$")
+        self.assertGreater(shot["dev"][0]["gb"], 0.15)
+        self.assertEqual([stop(wanted) for wanted in ("%d-1" % pid, str(pid), "", "1-1")], [1, 1, 1, 1])  # not one of the list
+        self.assertTrue(holdup.footprint(pid))
+        self.assertEqual(stop(shot["dev"][0]["id"]), 0)
+        self.assertFalse(holdup.footprint(pid))
+        self.assertIsNone(server.poll())
+        self.assertEqual(stop(shot["dev"][0]["id"]), 1)  # it is gone already
+        waiter = threading.Thread(target=server.wait)  # so that the server does not stay as a zombie
+        waiter.start()
+        self.assertEqual(stop(shot["dev"][1]["id"]), 0)
+        waiter.join(5)
+        self.assertFalse(holdup.footprint(child))
+        self.assertEqual([(e["label"], e["by"]) for e in self.logged()], [("node watch.js", "you"), ("dev server", "you")])
+        shot, _ = self.listed(HOLDUP_GUARD_LEFTOVER=str(pid))
+        self.assertEqual(([d["name"] for d in shot["dev"]], [e["kind"] for e in shot["recent"]]), ([], ["closed", "closed"]))
+
+    def test_stops_a_simulator_when_asked(self):
+        sim, env, device = self.simulator()
+        shot, stop = self.listed(**env)
+        [row] = shot["dev"]
+        self.assertEqual((row["name"], row["note"], row["close"]), ("Simulator", "Checking if it is used", False))
+        self.assertEqual(stop(row["id"]), 0)
+        self.assertEqual(self.calls(), ["shutdown " + device])
+        self.assertEqual(sim.wait(5), -signal.SIGTERM)
+
+    def test_tells_when_a_simulator_cannot_be_stopped(self):
+        _, env, _ = self.simulator(shutdown="exit 1")
+        shot, stop = self.listed(**env)
+        self.assertEqual((stop(shot["dev"][0]["id"]), self.logged()), (1, []))
+
+    def test_remembers_what_is_unused_after_a_restart(self):
+        cpu = {10: 5.0}
+        with mock.patch.object(holdup, "STATE", self.dir), mock.patch.dict(os.environ, HOLDUP_GUARD_ONLY="1"), mock.patch.multiple(
+                holdup, my_dev_servers=lambda: [10], my_simulators=lambda: [], my_processes=lambda: {10: (1, "node next dev")}, tree=lambda p: [p],
+                born=lambda p: 7, started_at=lambda p: 500, footprint=lambda p: holdup.GB, folder_of=lambda p: "/r/web", cpu_s=lambda p: cpu[p]):
+            def note(dev, now):
+                [row] = dev.rows(now)
+                return row["note"], row["unused"]
+            first = holdup.DevProcesses()
+            self.assertEqual(note(first, 1000), ("Checking if it is used", False))
+            self.assertEqual(note(first, 1031), ("Unused for 31 s", False))
+            cpu[10] += 5
+            self.assertEqual(note(first, 1062), ("In use", False))
+            for now in range(1100, 2000, 100):
+                note(first, now)
+            self.assertEqual(note(holdup.DevProcesses(), 2000), ("Unused for 16 min", True))
+            self.assertEqual(note(holdup.DevProcesses(), 9000), ("Checking if it is used", False))  # nobody looked for too long
+            for broken in ("[]", "{\"at\": 9000}", "{\"at\": \"x\"}", "no json"):
+                with open(os.path.join(self.dir, "dev"), "w") as f:
+                    f.write(broken)
+                self.assertEqual(note(holdup.DevProcesses(), 9001)[0], "Checking if it is used")
+
     def test_ignores_a_short_dip_and_small_servers(self):
         big, _ = self.server("big", 300)
         guard = self.guard(after="4")
@@ -774,6 +924,41 @@ class Running(unittest.TestCase):
         self.assertIsNone(j.poll())
         self.available(20)
         self.assertEqual(j.wait(10), 0)
+
+    def test_a_command_alone_waits_too_when_it_needs_more_than_is_available(self):
+        self.env.pop("HOLDUP_ALONE_GB")
+        self.available(4.8)  # the command needs 5
+        j = self.start("exit 0")
+        time.sleep(1.5)
+        self.assertIsNone(j.poll())
+        self.available(5.1)
+        self.assertEqual(j.wait(10), 0)
+
+    def written(self, gb):
+        """Tells how much was written to swap since the Mac started."""
+        self.env.update(HOLDUP_FAKE_SWAP=os.path.join(self.dir.name, "swap"), HOLDUP_SWAPPING_S="6")
+        with open(self.env["HOLDUP_FAKE_SWAP"], "w") as f:
+            f.write(str(gb))
+
+    def test_nothing_starts_while_the_mac_is_swapping(self):
+        self.written(500)
+        end = os.path.join(self.dir.name, "end")
+        runs = self.start("while [ ! -e '%s' ]; do sleep .1; done; exit 7" % end)
+        time.sleep(1.2)
+        self.written(500.5)
+        new = self.start("exit 0")  # there is enough memory for both
+        time.sleep(1)
+        self.assertIsNone(new.poll())
+        s = self.shot()
+        self.assertEqual((s["state"], len(s["running"]), s["waiting"][0]["why"]), ("swapping", 1, "waits, the Mac is swapping"))
+        self.assertEqual(self.limit("npx tsc"), 1800000)
+        self.written(501)
+        open(end, "w").close()
+        self.assertEqual(runs.wait(10), 7)  # what runs already goes on
+        self.assertIsNone(new.poll())
+        self.assertEqual(new.wait(20), 0)  # nothing more was written for 6 s
+        self.assertIn(b"writes to swap", new.stderr.read())
+        self.assertEqual(self.limit("npx tsc"), 60000)
 
     def test_gives_up(self):
         self.available(1)

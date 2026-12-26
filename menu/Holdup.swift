@@ -1,4 +1,5 @@
 // The menu bar app of Holdup. It draws what `holdup --json` prints and changes nothing in the queue.
+// Its Stop buttons run `holdup --stop`.
 //   Holdup                      run in the menu bar
 //   Holdup --render out.png     draw one line of JSON from the standard input as a picture, for tests
 import AppKit
@@ -10,13 +11,17 @@ struct Snapshot: Decodable {
     struct Warning: Decodable { let name, repo, note, place: String; let gb: Double? }
     struct Running: Decodable, Identifiable { let id, name, repo, note: String; let gb, holds: Double; let left, share: Double? }
     struct Waiting: Decodable, Identifiable { let id, name, repo, note, place: String; let gb: Double; let missing: Double?; let why: String? }
+    struct Dev: Decodable, Identifiable { let id, name, repo, note: String; let gb: Double; let unused, close: Bool }
     struct Recent: Decodable, Identifiable { let id, kind, name, repo, note, ago: String; let at: Double }
     let state, title, free: String
+    let swap: String?  // nil when nothing is in swap
+    let swapping: Bool
     let total, available, room: Double
     let parts: [Part]
     let warning: Warning?
     let running: [Running]
     let waiting: [Waiting]
+    let dev: [Dev]  // what should be closed comes first
     let recent: [Recent]
     let `guard`: Bool
 }
@@ -155,9 +160,9 @@ struct Row: View {
                     Text(name).layoutPriority(1)
                     Text(repo).foregroundStyle(colors.dim).truncationMode(.middle)
                 }
-                Spacer(minLength: 0)
-                Text(gigabytes).foregroundStyle(colors.dim).font(.system(size: 12)).layoutPriority(1)
-                Text(side).foregroundStyle(sideColor ?? colors.dim).font(.system(size: 12)).frame(minWidth: 68, alignment: .trailing).layoutPriority(1)
+                Spacer(minLength: 0).layoutPriority(-1)
+                if !gigabytes.isEmpty { Text(gigabytes).foregroundStyle(colors.dim).font(.system(size: 12)).layoutPriority(1) }
+                Text(side).foregroundStyle(sideColor ?? colors.dim).font(.system(size: 12)).frame(minWidth: gigabytes.isEmpty ? 0 : 68, alignment: .trailing).layoutPriority(1)
             }
             if showNote { Text(note).font(.system(size: 11)).foregroundStyle(colors.dim).padding(.leading, 17) }
         }
@@ -180,10 +185,32 @@ struct QuitStyle: ButtonStyle {
     }
 }
 
+/// What happened after a click on Stop. A dev process that is still used needs a second click, so that a slip does not stop it.
+enum Mark { case asked, stopping, failed }
+
+struct StopButton: View {
+    let colors: Palette, name: String, mark: Mark?
+    let press: () -> Void
+
+    var body: some View {
+        Button(action: press) {
+            Text(mark == .stopping ? "Stopping" : mark == .asked ? "Sure?" : "Stop").font(.system(size: 11, weight: .medium))
+                .foregroundStyle(mark == .asked ? colors.red : mark == .stopping ? colors.dim : colors.text)
+                .frame(width: 56, height: 22)
+                .background(colors.chip, in: RoundedRectangle(cornerRadius: 6))
+        }
+        .buttonStyle(.plain)
+        .disabled(mark == .stopping)
+        .accessibilityLabel(mark == .asked ? "Stop \(name), are you sure?" : "Stop \(name)")
+    }
+}
+
 struct QueueView: View {
     let snapshot: Snapshot?
     var hues: [String: Int] = [:]
+    var marks: [String: Mark] = [:]
     var moves = false
+    var press: (Snapshot.Dev) -> Void = { _ in }
     let close: () -> Void
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var still
@@ -219,15 +246,22 @@ struct QueueView: View {
 
     private func header(_ s: Snapshot) -> some View {
         let counts = [(s.running.count, "running"), (s.waiting.count, "waiting")].filter { $0.0 > 0 }.map { "\($0.0) \($0.1)" }
-        return HStack(alignment: .firstTextBaseline, spacing: 5) {
-            Text(gb(s.available).dropLast(3)).font(.system(size: 26, weight: .semibold)).tracking(-0.5)
-                .foregroundStyle(s.state == "critical" ? colors.red : colors.text)
-            Text("GB available").foregroundStyle(colors.dim)
-            Spacer()
-            Text(counts.isEmpty ? "Nothing is running" : counts.joined(separator: ", ")).foregroundStyle(colors.dim)
+        return VStack(alignment: .leading, spacing: 1) {
+            HStack(alignment: .firstTextBaseline, spacing: 5) {
+                Text(gb(s.available).dropLast(3)).font(.system(size: 26, weight: .semibold)).tracking(-0.5)
+                    .foregroundStyle(s.state == "critical" ? colors.red : colors.text)
+                Text("GB available").foregroundStyle(colors.dim)
+                Spacer()
+                Text(counts.isEmpty ? "Nothing is running" : counts.joined(separator: ", ")).foregroundStyle(colors.dim)
+            }
+            .help(s.free)
+            if let swap = s.swap {
+                Text(swap).font(.system(size: 12, weight: s.swapping ? .semibold : .regular)).foregroundStyle(s.swapping ? colors.amber : colors.dim)
+                    .help(s.swapping ? "Memory is full, so macOS moves some of it to the disk. That makes the Mac slow."
+                        : "macOS moved this to the disk when memory was full. It can stay there long after memory is free again.")
+            }
         }
         .padding(.horizontal, 20).padding(.top, 14).padding(.bottom, 12)
-        .help(s.free)
         .accessibilityElement(children: .combine)
     }
 
@@ -262,6 +296,27 @@ struct QueueView: View {
         .padding(.horizontal, 8)
     }
 
+    /// What developers leave running. An amber dot means that it should be closed.
+    @ViewBuilder private func dev(_ s: Snapshot) -> some View {
+        let closable = s.dev.filter(\.close).reduce(0) { $0 + $1.gb }
+        HStack {
+            Text("Dev processes")
+            Spacer()
+            if closable > 0 { Text("\(gb(closable)) to free up").foregroundStyle(colors.amber) }
+        }
+        .font(.system(size: 11)).foregroundStyle(colors.dim).padding(.top, 8).padding(.bottom, 2)
+        ForEach(s.dev.prefix(most)) { d in
+            HStack(spacing: 10) {
+                Row(colors: colors, color: d.close ? colors.amber : colors.dim, name: d.name, repo: d.repo, hollow: !d.close, side: gb(d.gb),
+                    note: marks[d.id] == .failed ? "Holdup could not stop it" : d.note, showNote: true)
+                StopButton(colors: colors, name: "\(d.name) \(d.repo)", mark: marks[d.id]) { press(d) }
+            }
+        }
+        if s.dev.count > most {
+            Text("\(s.dev.count - most) more").foregroundStyle(colors.dim).padding(.vertical, 6.5).padding(.leading, 17)
+        }
+    }
+
     @ViewBuilder private func list(_ s: Snapshot) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             if let w = s.warning {
@@ -282,10 +337,11 @@ struct QueueView: View {
             if s.warning == nil && s.running.isEmpty && s.waiting.isEmpty {
                 if s.recent.isEmpty { Text("Nothing has finished yet.").foregroundStyle(colors.dim).padding(.vertical, 6.5) }
                 ForEach(s.recent.prefix(3)) { r in
-                    Row(colors: colors, color: ["ok": colors.green, "error": colors.amber][r.kind] ?? colors.red, name: r.name, repo: r.repo,
-                        side: r.ago, note: r.note, showNote: r.kind != "ok")
+                    Row(colors: colors, color: ["ok": colors.green, "error": colors.amber, "closed": colors.dim][r.kind] ?? colors.red,
+                        name: r.name, repo: r.repo, side: r.ago, note: r.note, showNote: !["ok", "closed"].contains(r.kind))
                 }
             }
+            if !s.dev.isEmpty { dev(s) }
         }
     }
 }
@@ -342,19 +398,24 @@ final class Model: ObservableObject {
     @Published private(set) var snapshot: Snapshot?
     /// The color of every running command. It keeps its color until it ends.
     private(set) var hues: [String: Int] = [:]
+    @Published var marks: [String: Mark] = [:]
 
     func show(_ new: Snapshot?) {
         let ids = new?.running.map(\.id) ?? []
         hues = hues.filter { ids.contains($0.key) }
         for id in ids where hues[id] == nil { hues[id] = (0...ids.count).first { !hues.values.contains($0) } }
+        if let new { marks = marks.filter { id, _ in new.dev.contains { $0.id == id } } }
         snapshot = new
     }
 }
 
 struct LiveView: View {
     @ObservedObject var model: Model
+    var press: (Snapshot.Dev) -> Void = { _ in }
     let close: () -> Void
-    var body: some View { QueueView(snapshot: model.snapshot, hues: model.hues, moves: model.open, close: close) }
+    var body: some View {
+        QueueView(snapshot: model.snapshot, hues: model.hues, marks: model.marks, moves: model.open, press: press, close: close)
+    }
 }
 
 final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNUserNotificationCenterDelegate {
@@ -375,7 +436,7 @@ final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNUserNotif
         popover.behavior = .transient
         popover.delegate = self
         popover.hasFullSizeContent = true
-        let host = NSHostingController(rootView: LiveView(model: model) { NSApp.terminate(nil) })
+        let host = NSHostingController(rootView: LiveView(model: model, press: { [weak self] in self?.press($0) }) { NSApp.terminate(nil) })
         host.sizingOptions = .preferredContentSize
         popover.contentViewController = host
         show(nil)
@@ -410,10 +471,33 @@ final class App: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNUserNotif
     func popoverWillShow(_: Notification) { model.open = true }
     func popoverDidClose(_: Notification) { model.open = false }
 
+    private let holdup = URL(fileURLWithPath: ProcessInfo.processInfo.environment["HOLDUP_BIN"] ?? NSHomeDirectory() + "/.holdup/holdup")
+
+    private func press(_ dev: Snapshot.Dev) {
+        let id = dev.id
+        guard dev.unused || model.marks[id] == .asked else {
+            model.marks[id] = .asked
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [model] in if model.marks[id] == .asked { model.marks[id] = nil } }
+            return
+        }
+        let process = Process()
+        process.executableURL = holdup
+        process.arguments = ["--stop", id]
+        process.standardInput = FileHandle.nullDevice
+        process.terminationHandler = { [model] ended in
+            // When it worked, the process leaves the list with the next line from holdup.
+            DispatchQueue.main.async { if ended.terminationStatus != 0 { model.marks[id] = .failed } }
+        }
+        model.marks[id] = .stopping
+        do { try process.run() } catch {
+            NSLog("cannot start holdup: %@", error.localizedDescription)
+            model.marks[id] = .failed
+        }
+    }
+
     private func read() {
         let process = Process(), pipe = Pipe()
-        process.executableURL = URL(fileURLWithPath: ProcessInfo.processInfo.environment["HOLDUP_BIN"]
-            ?? NSHomeDirectory() + "/.holdup/holdup")
+        process.executableURL = holdup
         process.arguments = ["--json"]
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = pipe

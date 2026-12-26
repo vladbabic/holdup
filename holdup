@@ -12,12 +12,14 @@
 Used by the other parts:
   holdup --json                  one line of JSON every second, for the menu bar app
   holdup --guard                 watch the memory and stop a dev server when it runs critically low
+  holdup --stop <id>             stop one of the dev processes that --json lists, for the menu bar app
   holdup --hook claude|codex     the PreToolUse hook that --connect adds
 
 How it decides:
 - Commands start in the order they came. One starts when the expected memory of everything
   running stays within budget_gb and also fits in the memory that is available right now.
   A command that could not start even with nothing else running lets the ones behind it go first.
+- While the Mac is swapping, no command starts. What runs already goes on.
 - The expected memory is the second highest of the last 8 runs of the same command in the same
   repo, so that one unusual run does not count. Up to 3 runs, it is the highest.
 - While a command runs, its memory is measured every second. If the Mac runs critically low,
@@ -26,6 +28,7 @@ How it decides:
 - Dev servers are not queued. If you install the guard, it stops dev servers and iOS simulators that nobody
   uses when memory is low or a command waits for it. When memory stays critically low for guard_after_s and
   nothing is unused, it stops the dev server that uses the most. It stops nothing else.
+- The views also list other dev processes that were left behind. Only a person stops those.
 
 Settings are optional: a JSON object in config.json next to this file, such as {"budget_gb": 12}.
 An environment variable such as HOLDUP_BUDGET_GB wins over the file.
@@ -42,6 +45,7 @@ import shlex
 import shutil
 import signal
 import stat
+import struct
 import subprocess
 import sys
 import time
@@ -57,7 +61,7 @@ def sysctl(name, kind=ctypes.c_int):
     size = ctypes.c_size_t(ctypes.sizeof(v))
     if _libc.sysctlbyname(name.encode(), ctypes.byref(v), ctypes.byref(size), None, ctypes.c_size_t(0)) != 0:
         raise OSError(ctypes.get_errno(), name)
-    return v.value
+    return getattr(v, "value", v)
 
 
 def read_json(path, default):
@@ -83,7 +87,7 @@ def _num(name, default):
 TOTAL_GB = sysctl("hw.memsize", ctypes.c_uint64) / GB
 BUDGET_GB = _num("budget_gb", TOTAL_GB * 0.6)  # all queued commands together
 RESERVE_GB = _num("reserve_gb", 0)  # must stay available when several commands run together
-ALONE_GB = _num("alone_gb", TOTAL_GB * 0.1)  # a command that runs alone may push this much of other apps to swap
+ALONE_GB = _num("alone_gb", 0)  # a command that runs alone may push this much of other apps to swap
 CRITICAL_GB = _num("critical_gb", TOTAL_GB * 0.03)  # below this, the newest command is stopped
 CRITICAL_LEVEL = 25  # the same, for the percentage of memory that is neither locked nor compressed
 JOB_CAP_GB = _num("job_cap_gb", TOTAL_GB * 0.75)  # no single command may use more
@@ -91,6 +95,8 @@ MAX_WAIT_S = _num("max_wait_s", 25 * 60)  # then give up with exit code 75
 GUARD_AFTER_S = _num("guard_after_s", 10)  # the queue reacts after 2 s, so it goes first
 GUARD_PAUSE_S = _num("guard_pause_s", 20)  # between two stopped dev servers
 GUARD_MIN_GB = _num("guard_min_gb", 2)  # stopping a smaller dev server would not help
+SWAPPING_GB = _num("swapping_gb", 0.1)  # this much written to swap within SWAPPING_S means that the Mac is swapping now
+SWAPPING_S = _num("swapping_s", 30)
 LOW_GB = _num("low_gb", TOTAL_GB * 0.1)  # below this, the guard stops dev servers that nobody uses
 IDLE_S = _num("idle_s", 15 * 60)  # a dev server that did nothing for this long is not used
 IDLE_CPU = 0.005  # nothing means less than this part of one core. A forgotten Next.js server used 0.0001
@@ -434,6 +440,15 @@ def without_queue(command):
 
 # --------------------------------------------------------------------------- memory
 
+def vm_statistics():
+    v = (ctypes.c_uint32 * 64)()  # vm_statistics64: 4 counts, 9 uint64, then the counts used below
+    count = ctypes.c_uint32(38)
+    _libc.mach_host_self.restype = ctypes.c_uint32
+    if _libc.host_statistics64(_libc.mach_host_self(), 4, v, ctypes.byref(count)) != 0:
+        raise OSError(errno.EPERM, "memory statistics")
+    return v
+
+
 def available_gb():
     fake = os.environ.get("HOLDUP_FAKE_AVAILABLE")  # tests: a file that holds the number
     if fake:
@@ -441,13 +456,34 @@ def available_gb():
             return float(f.read())
     # Free, file-backed and purgeable memory. The kernel's own kern.memorystatus_level is not used:
     # it also counts memory that apps are using, and showed 27 GB when 15 GB was really available.
-    v = (ctypes.c_uint32 * 64)()  # vm_statistics64: 4 counts, 9 uint64, then the counts used here
-    count = ctypes.c_uint32(38)
-    _libc.mach_host_self.restype = ctypes.c_uint32
-    if _libc.host_statistics64(_libc.mach_host_self(), 4, v, ctypes.byref(count)) != 0:
-        raise OSError(errno.EPERM, "memory statistics")
+    v = vm_statistics()
     free, purgeable, external = v[0], v[22], v[34]
     return (free + purgeable + external) * os.sysconf("SC_PAGE_SIZE") / GB
+
+
+class _Swap(ctypes.Structure):  # xsw_usage
+    _fields_ = [("total", ctypes.c_uint64), ("free", ctypes.c_uint64), ("used", ctypes.c_uint64),
+                ("page", ctypes.c_uint32), ("encrypted", ctypes.c_int)]
+
+
+def swap_used_gb():
+    """How much is in swap, only for the views. None when a sandbox refuses to tell."""
+    try:
+        return 0 if os.environ.get("HOLDUP_FAKE_AVAILABLE") else sysctl("vm.swapusage", _Swap).used / GB
+    except OSError:
+        return None
+
+
+def swap_written_gb():
+    """How much was written to swap since the Mac started."""
+    fake = os.environ.get("HOLDUP_FAKE_SWAP")  # tests: a file that holds the number
+    if fake:
+        with open(fake) as f:
+            return float(f.read())
+    if os.environ.get("HOLDUP_FAKE_AVAILABLE"):
+        return 0
+    v = vm_statistics()
+    return (v[30] | v[31] << 32) * os.sysconf("SC_PAGE_SIZE") / GB
 
 
 def pressure_critical():
@@ -555,6 +591,29 @@ def write_json(path, data):
     with open(tmp, "w") as f:
         json.dump(data, f)
     os.replace(tmp, path)
+
+
+class Swap:
+    """Tells whether the Mac is swapping now. What is in swap does not tell it, because macOS leaves data there long
+    after memory is free again. So it looks at how much was written in the last swapping_s.
+    Everything that looks shares what it saw, so that a command that just came knows what happened before it."""
+
+    def __init__(self):
+        self.seen = []  # when, and how much was written until then
+
+    def look(self, now=None):
+        now, written = now or time.time(), swap_written_gb()
+        path, ours = os.path.join(STATE, "swap"), state_is_ours()
+        seen = {at: n for at, n in self.seen + (read_json(path, []) if ours else []) if 0 <= now - at <= SWAPPING_S}
+        self.seen = sorted(seen.items())
+        if not self.seen or now - self.seen[-1][0] >= 1:
+            self.seen.append((now, written))
+            try:
+                if ours:
+                    write_json(path, self.seen)
+            except OSError:
+                pass  # a read-only sandbox
+        return written - self.seen[0][1] >= SWAPPING_GB
 
 
 class Ticket:
@@ -669,8 +728,10 @@ def missing_gb(need, running):
     return max(0, need + (RESERVE_GB if running else -ALONE_GB) - room_gb(running))
 
 
-def fits(need, running):
+def fits(need, running, swapping):
     """None when a command may start now, otherwise the reason to wait."""
+    if swapping:
+        return "the Mac is short of memory and writes to swap"
     if running and committed_gb(running) + need > BUDGET_GB:
         return "%d running, %.0f of %.0f GB taken, this one needs about %.0f GB" % (
             len(running), committed_gb(running), BUDGET_GB, need)
@@ -687,11 +748,13 @@ def in_the_way(waiting, running):
     return [t for t in waiting if t["need"] - ALONE_GB <= without_us]
 
 
-def shortage(need, running):
+def shortage(need, running, swapping):
     """What the next command waits for: how much memory in GB, and the reason in a few words."""
     missing, over = missing_gb(need, running), committed_gb(running) + need - BUDGET_GB if running else 0
     if over > missing:
         return over, "waits, commands may only take %.0f GB" % BUDGET_GB
+    if swapping and missing < 0.05:
+        return missing, "waits, the Mac is swapping"
     return missing, "needs %s more" % gb(missing) if missing >= 0.05 else "starts now"
 
 
@@ -706,24 +769,27 @@ def biggest_processes():
 
 def wait_for_memory(need):
     """The wait of a command that cannot reach the queue, such as one in a read-only sandbox."""
-    end = time.time() + MAX_WAIT_S
-    while fits(need, []):
+    end, swap = time.time() + MAX_WAIT_S, Swap()
+    while True:
+        why = fits(need, [], swap.look())
+        if not why:
+            return True
         if time.time() > end:
-            say("gave up: %s. The command did NOT run." % fits(need, []))
+            say("gave up: %s. The command did NOT run." % why)
             return False
         time.sleep(1)
-    return True
 
 
 def wait_for_turn(queue, ticket):
     began = told = time.time()
-    first = True
+    first, swap = True, Swap()
     while True:
         with queue:
             everyone = tickets()
             running = [d for n, d in everyone if d.get("state") == "running"]
             ahead = in_the_way([d for n, d in everyone if d.get("state") == "waiting" and n < ticket.name], running)
-            why = "%d ahead in the queue" % len(ahead) if ahead else fits(ticket.data["need"], running)
+            swapping = swap.look()
+            why = "%d ahead in the queue" % len(ahead) if ahead else fits(ticket.data["need"], running, swapping)
             if not why:
                 ticket.data.update(state="running", started=time.time())
                 ticket.save()
@@ -833,7 +899,7 @@ def run(argv):
         except OSError as e:
             say("cannot start %s: %s" % (argv[0], e.strerror))
             return 127 if e.errno == errno.ENOENT else 126
-        peak, low = 0, 0
+        peak, low, swap = 0, 0, Swap()
         while True:
             try:
                 code = child.wait(timeout=1)
@@ -849,6 +915,7 @@ def run(argv):
             if ticket:
                 ticket.data.update(used=round(used, 2), used_peak=peak)
                 ticket.save()
+            swap.look()  # for the next command
             free = available_gb()
             low = low + 1 if memory_critical() else 0
             if used > JOB_CAP_GB:
@@ -899,17 +966,19 @@ def find_dev_servers(rows):
         if "/.next/dev/" in command and rows.get(parent, (0, ""))[1].startswith("next-server"):
             found.add(parent)
 
-    def inside_another(pid):
-        seen = {pid}
-        pid = rows[pid][0]
-        while pid in rows and pid not in seen:
-            if pid in found:
-                return True
-            seen.add(pid)
-            pid = rows[pid][0]
-        return False
+    return sorted(pid for pid in found if not inside(pid, rows, found))
 
-    return sorted(pid for pid in found if not inside_another(pid))
+
+def inside(pid, rows, found):
+    """True when one of the parents of this process is in `found`."""
+    seen = {pid}
+    pid = rows.get(pid, (0, ""))[0]
+    while pid in rows and pid not in seen:
+        if pid in found:
+            return True
+        seen.add(pid)
+        pid = rows[pid][0]
+    return False
 
 
 def my_processes():
@@ -986,11 +1055,14 @@ class Unused:
     def __init__(self):
         self.seen, self.looked = {}, 0
 
+    def find(self):
+        return [(pid, None) for pid in my_dev_servers()] + my_simulators()
+
     def look(self, now):
         before, self.seen, passed = self.seen, {}, now - self.looked
-        simulators = my_simulators()
-        rows = my_processes() if simulators else {}
-        for pid, device in [(pid, None) for pid in my_dev_servers()] + simulators:
+        found = self.find()
+        rows = my_processes() if any(device for _, device in found) else {}
+        for pid, device in found:
             start, cpu, since = born(pid), {p: cpu_s(p) for p in tree(pid)}, now
             old = before.get(pid)
             if old and old["start"] == start:
@@ -1001,7 +1073,7 @@ class Unused:
                 else:
                     used = sum(spent.values()) > IDLE_CPU * passed
                 since = now if used else old["since"]
-            self.seen[pid] = {"start": start, "cpu": cpu, "since": since, "device": device}
+            self.seen[pid] = {"start": start, "cpu": cpu, "since": since, "device": device, "new": not (old and old["start"] == start)}
         self.looked = now
 
     def big(self, now):
@@ -1041,6 +1113,159 @@ class Unused:
         return None
 
 
+# What a dev process runs on, and what may stand between it and the terminal or agent that started it.
+RUNTIME = re.compile(r"^(\S*/)?(node|bun|deno|python[\d.]*|ruby|php|java|next-server|esbuild|convex-local-backend)(\s|$)", re.I)
+STARTER = re.compile(r"^-?(\S*/)?((ba|z|da)?sh|npm|npx|pnpm|yarn|bunx)(\s|$)")
+# An agent can live on without a terminal, and so can what runs inside tmux. These are never left behind.
+AGENT = re.compile(r"(^|/)(claude|codex|gemini|opencode|aider|cursor-agent|tmux|screen|holdup)(\s|$)")
+CONVEX = re.compile(r"^(\S*/)?node\s(\S+\s)*?\S*/convex/bin/main\.js\s+dev(\s|$)")
+
+
+def find_leftovers(rows, services):
+    """The dev processes whose terminal or agent is gone, as {top process: all its processes}. macOS gives them to
+    launchd (pid 1), but that is also the parent of the `services` that somebody set up to run in the background."""
+    children = {}
+    for pid, (parent, _) in rows.items():
+        children.setdefault(parent, []).append(pid)
+    found = {}
+    for top in children.get(1, []):
+        if top in services or not (RUNTIME.match(rows[top][1]) or STARTER.match(rows[top][1])):
+            continue
+        family = [top]
+        for pid in family:
+            family += children.get(pid, [])
+        commands = [rows[p][1] for p in family]
+        if any(map(RUNTIME.match, commands)) and not any(AGENT.search(c) or KEEPS_RUNNING.search(c) for c in commands):
+            found[top] = family
+    return found
+
+
+def in_a_repo(folder):
+    """Also True for a folder that is gone, such as a worktree that was removed while its server went on."""
+    if folder and not os.path.exists(folder):
+        return True
+    while folder not in ("", "/"):
+        if os.path.exists(os.path.join(folder, ".git")):
+            return True
+        folder = os.path.dirname(folder)
+    return False
+
+
+def my_leftovers(rows):
+    out = subprocess.run(["/bin/launchctl", "list"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout
+    services = {int(line.split()[0]) for line in out.decode(errors="replace").splitlines() if line[:1].isdigit()}
+    if not services:
+        return {}  # without this list, a service looks the same as something that was left behind
+    found = {pid: family for pid, family in find_leftovers(rows, services).items() if in_a_repo(folder_of(pid))}
+    only = os.environ.get("HOLDUP_GUARD_LEFTOVER")  # tests: the same as for the simulators
+    if only or os.environ.get("HOLDUP_GUARD_ONLY") or os.environ.get("HOLDUP_FAKE_AVAILABLE"):
+        found = {pid: family for pid, family in found.items() if str(pid) == only}
+    return found
+
+
+def dev_label(command):
+    """A short name for a dev process: "Convex", or the program and its script, such as "node server.js"."""
+    if CONVEX.match(command):
+        return "Convex"
+    words = command.split()
+    script = next((w for w in words[1:] if not w.startswith("-")), "")
+    return " ".join(filter(None, (os.path.basename(words[0]).lower(), os.path.basename(script))))[:40]
+
+
+def started_at(pid):
+    info = ctypes.create_string_buffer(136)  # proc_bsdinfo: the start time in seconds is at 120
+    return struct.unpack_from("<Q", info.raw, 120)[0] if _libc.proc_pidinfo(pid, 3, ctypes.c_uint64(0), info, 136) == 136 else None
+
+
+class DevProcesses(Unused):
+    """What developers leave running: dev servers, simulators, and processes that were left behind. This is for people
+    who look and decide, so it knows more than the guard, which stops things by itself.
+    What was used when is shared in a file, so that it is still known after a restart of the app."""
+
+    def __init__(self):
+        super().__init__()
+        self.found, self.found_at = {}, 0
+
+    def find(self):
+        rows = my_processes()
+        servers, found = my_dev_servers(), {}
+        for pid, family in my_leftovers(rows).items():
+            label = "dev server" if set(servers) & set(family) else dev_label(next(rows[p][1] for p in family if RUNTIME.match(rows[p][1])))
+            found[pid] = {"label": label, "repo": folder_of(pid), "device": None, "left": True}
+        only = os.environ.get("HOLDUP_GUARD_ONLY") or os.environ.get("HOLDUP_FAKE_AVAILABLE")
+        convex = [] if only else [pid for pid, (_, command) in rows.items() if CONVEX.match(command)]
+        for pid, label in [(p, "Convex") for p in convex] + [(p, "dev server") for p in servers]:
+            if pid not in found and not inside(pid, rows, found):
+                found[pid] = {"label": label, "repo": folder_of(pid), "device": None, "left": False}
+        for pid, device in my_simulators():
+            found[pid] = {"label": "simulator", "repo": simulator_name(device), "device": device, "left": False}
+        self.found, self.found_at = {}, time.time()
+        for pid, this in found.items():
+            start = born(pid)
+            if start:
+                self.found[pid] = dict(this, id="%d-%d" % (pid, start), start=start, since=started_at(pid), gb=tree_gb(pid))
+        return [(pid, this["device"]) for pid, this in self.found.items()]
+
+    def look(self, now):
+        path, ours = os.path.join(STATE, "dev"), state_is_ours()
+        try:
+            shared = read_json(path, {}) if ours else {}
+            if self.looked < shared.get("at", 0) <= now and now - shared["at"] < 300:
+                self.seen = {int(pid): dict(s, cpu={int(p): n for p, n in s["cpu"].items()}) for pid, s in shared["seen"].items()}
+                self.looked = shared["at"]
+        except (AttributeError, KeyError, TypeError, ValueError):
+            pass  # not what we wrote
+        if now - self.looked < 30:
+            return
+        super().look(now)
+        try:
+            if ours:
+                write_json(path, {"at": now, "seen": self.seen})
+        except OSError:
+            pass
+
+    def rows(self, now):
+        """For the views: what should be closed comes first, then the biggest."""
+        self.look(now)
+        if now - self.found_at > 10:
+            self.find()
+        out = []
+        for pid, this in self.found.items():
+            if this["gb"] < LEFTOVER_GB or born(pid) != this["start"]:
+                continue
+            seen = self.seen.get(pid, {"since": now, "new": True})
+            idle = now - seen["since"]
+            unused = idle >= (SIMULATOR_IDLE_S if this["device"] else IDLE_S)
+            use = "checking if it is used" if seen["new"] else "in use" if seen["since"] >= self.looked else "unused for " + duration(idle)
+            if this["left"]:
+                note = "Left behind, " + (use if unused else "running for " + duration(now - (this["since"] or now)))
+            else:
+                note = use[0].upper() + use[1:]
+            out.append({"id": this["id"], "name": display_name(this["label"]), "repo": os.path.basename(this["repo"]), "gb": this["gb"],
+                        "note": note, "unused": unused, "close": unused or this["left"]})
+        return sorted(out, key=lambda r: (not r["close"], -r["gb"]))
+
+
+def stop_dev_process(wanted):
+    """Stops one that the views list. The id holds the start time, so it can never mean a newer process."""
+    dev = DevProcesses()
+    dev.find()
+    pid, this = next(((pid, this) for pid, this in dev.found.items() if this["id"] == wanted), (0, None))
+    if not this:
+        say("there is no such dev process any more.")
+        return 1
+    if this["device"]:
+        stopped = shut_down_simulator(this["device"])
+    else:
+        stop_pids(tree(pid))
+        stopped = born(pid) != this["start"]
+    if not stopped:
+        say("could not stop %s." % display_name(this["label"]))
+        return 1
+    Queue.log(label=this["label"], repo=this["repo"], peak_gb=round(this["gb"], 1), stopped="you stopped it", by="you")
+    return 0
+
+
 def queue_is_missing_gb():
     """How much memory the first waiting command is missing, or 0 when it waits for something else."""
     rows = [d for _, d in tickets(clean=False)] if state_is_ours() else []
@@ -1065,11 +1290,12 @@ def guard():
     say("%s the guard started. Dev servers now: %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), ", ".join(seen) or "none"))
     low_since = short_since = None
     last_beat = stopped = tried = 0
-    unused = Unused()
+    unused, swap = Unused(), Swap()
     while True:
         time.sleep(1)
         now = time.time()
         try:
+            swap.look()  # for the next command
             critical = memory_critical()
             if now - last_beat > 10 or critical != bool(low_since):
                 low_since = now if critical and not low_since else low_since if critical else None
@@ -1154,8 +1380,8 @@ def must_wait(command, cwd):
         running = [d for d in rows if d.get("state") == "running"]
         if in_the_way([d for d in rows if d.get("state") == "waiting"], running):
             return True
-        repo = repo_of(cwd or os.getcwd())
-        return any(fits(expected(repo, label), running) for _, label in heavy_parts(command))
+        repo, swapping = repo_of(cwd or os.getcwd()), Swap().look()
+        return any(fits(expected(repo, label), running, swapping) for _, label in heavy_parts(command))
     except (OSError, ValueError, KeyError, TypeError):
         return True
 
@@ -1264,6 +1490,9 @@ def connect(client, on=True):
 
 def status():
     print("Available memory: %.1f of %.0f GB" % (available_gb(), TOTAL_GB))
+    line = swap_line(swap_used_gb(), Swap().look())
+    if line:
+        print(line)
     print("The dev server guard is %s." % ("on" if guard_is_on() else "off"))
     rows = tickets(clean=False) if state_is_ours() else []
     for _, d in rows:
@@ -1297,6 +1526,12 @@ def gb(n):
     return ("%.1f" if n < 9.95 else "%.0f") % n + " GB"
 
 
+def swap_line(used, swapping):
+    if swapping:
+        return "Swapping now" + (", %s in swap" % gb(used) if used else "")
+    return "%s in swap, left from earlier" % gb(used) if used and used >= 0.05 else None
+
+
 def duration(s):
     s = max(0, round(s))
     if s < 90:
@@ -1305,12 +1540,13 @@ def duration(s):
 
 
 class Views:
-    """Collects what the live views show. It only reads: it starts, stops and changes nothing."""
+    """Collects what the live views show. It starts, stops and changes nothing in the queue."""
 
     def __init__(self):
         self.total = TOTAL_GB
         self.log_seen, self.log = None, []
         self.servers_at, self.servers = 0, []
+        self.swap, self.dev = Swap(), DevProcesses()
 
     def read_log(self):
         if not state_is_ours():
@@ -1356,19 +1592,20 @@ class Views:
             else:
                 waiting.append(dict(row, gb=d["need"], note="Needs about %s, waiting for %s" % (gb(d["need"]), duration(now - d["since"])),
                                     place="next" if not waiting else "#%d in line" % (len(waiting) + 1)))
-        busy = [d for d in rows if d["state"] == "running"]
+        busy, swapping = [d for d in rows if d["state"] == "running"], self.swap.look(now)
         if waiting:
-            waiting[0]["missing"], waiting[0]["why"] = shortage(waiting[0]["gb"], busy)
+            waiting[0]["missing"], waiting[0]["why"] = shortage(waiting[0]["gb"], busy, swapping)
         recent = []
         for e in log[-6:][::-1]:
             at = time.mktime(time.strptime(e["at"], "%Y-%m-%d %H:%M:%S"))
-            kind = ("server" if e["label"] in ("dev server", "simulator") else "gave_up" if e["stopped"] == GAVE_UP else
+            kind = ("closed" if e.get("by") else "server" if e["label"] in ("dev server", "simulator") else "gave_up" if e["stopped"] == GAVE_UP else
                     "stopped" if e["stopped"] else "ok" if e["exit"] == 0 else "error")
             recent.append({
                 "id": "%s %s %s" % (e["at"], e["label"], e["repo"]), "at": at, "kind": kind,
                 "name": display_name(e["label"]), "repo": os.path.basename(e["repo"]), "ago": duration(now - at) + " ago",
                 "note": {"server": ("Nobody used it for %s, it used %s" % (duration(e["idle_s"]), gb(e["peak_gb"])) if "idle_s" in e
                                     else "Stopped, it used %s" % gb(e["peak_gb"])),
+                         "closed": "You stopped it, it used %s" % gb(e["peak_gb"]),
                          "gave_up": "Did not run, it waited for %s" % duration(e.get("waited_s", 0)),
                          "stopped": "Stopped because of memory", "ok": "Took %s" % duration(e.get("ran_s", 0)),
                          "error": "Took %s, ended with an error" % duration(e.get("ran_s", 0))}[kind]
@@ -1392,14 +1629,15 @@ class Views:
                        "place": "stops in " + duration(stop_at - now) if target and stop_at and stop_at > now else
                        "stopping" if target and on else ""}
         return {
-            "state": "critical" if critical else "waiting" if waiting else "calm",
-            "title": gb(free) + (" · %d waiting" % len(waiting) if waiting else ""),
+            "state": "critical" if critical else "swapping" if swapping else "waiting" if waiting else "calm",
+            "title": gb(free) + (" · swapping" if swapping else " · %d waiting" % len(waiting) if waiting else ""),
+            "swap": swap_line(swap_used_gb(), swapping), "swapping": swapping,
             "free": "%s of %.0f GB available" % (gb(free)[:-3], self.total),
             "total": self.total, "available": free, "room": max(0, room_gb(busy)),
             "parts": [{"name": "Apps", "share": (used - queue_gb - server_gb) / self.total, "text": gb(used - queue_gb - server_gb)},
                       {"name": "Commands", "share": queue_gb / self.total, "text": gb(queue_gb)},
                       {"name": "Dev servers", "share": server_gb / self.total, "text": gb(server_gb)}],
-            "warning": warning, "running": running, "waiting": waiting, "recent": recent, "guard": on}
+            "warning": warning, "running": running, "waiting": waiting, "dev": self.dev.rows(now), "recent": recent, "guard": on}
 
 
 def stream_json():
@@ -1417,7 +1655,7 @@ def stream_json():
 def draw(s, width):
     """The snapshot as lines for a terminal."""
     width = max(30, min(width, 88))
-    paint = {"calm": "32", "waiting": "33", "critical": "31"}[s["state"]]
+    paint = {"calm": "32", "waiting": "33", "swapping": "33", "critical": "31"}[s["state"]]
 
     def color(code, text):
         return "\033[%sm%s\033[0m" % (code, text)
@@ -1441,7 +1679,10 @@ def draw(s, width):
         bar += color(code, "█" * n)
         key.append((color(code, "█"), " %s %s" % (part["name"], part["text"])))
     one_line = sum(len(text) + 3 for _, text in key) - 2 <= width
-    lines += [bar + color("2", "░" * (width - filled)), *("  " if one_line else "\n").join(a + b for a, b in key).split("\n"), ""]
+    lines += [bar + color("2", "░" * (width - filled)), *("  " if one_line else "\n").join(a + b for a, b in key).split("\n")]
+    if s["swap"]:
+        lines.append(color("33" if s["swapping"] else "2", s["swap"][:width]))
+    lines.append("")
     if s["warning"]:
         lines += row("31", "!", s["warning"], s["warning"]["place"]) + [note(s["warning"]["note"])]
     for r in s["running"]:
@@ -1455,10 +1696,14 @@ def draw(s, width):
         lines += row("33", "…", r, r["place"]) + [note(r["note"])]
     if not (s["warning"] or s["running"] or s["waiting"]):
         lines += ["Nothing is running or waiting."]
+    if s["dev"]:
+        lines += ["", color("2", "Dev processes")]
+        for r in s["dev"][:5]:
+            lines += row("33" if r["close"] else "2", "●", r, gb(r["gb"])) + [note(r["note"])]
     if s["recent"] and not s["waiting"]:
         lines += ["", color("2", "Recent")]
         for r in s["recent"][:3]:
-            code, sign = {"ok": ("32", "✓"), "error": ("33", "✓")}.get(r["kind"], ("31", "✕"))
+            code, sign = {"ok": ("32", "✓"), "error": ("33", "✓"), "closed": ("2", "✕")}.get(r["kind"], ("31", "✕"))
             lines += row(code, sign, r, r["ago"]) + [note(r["note"])]
     return lines + ["", "The dev server guard is %s." % ("on" if s["guard"] else "off")]
 
@@ -1503,6 +1748,8 @@ def main(argv):
         return stream_json()
     if argv[0] == "--status":
         return status()
+    if argv[0] == "--stop":
+        return stop_dev_process(argv[1] if len(argv) > 1 else "")
     if argv[0] == "--log":
         try:
             if not state_is_ours():
