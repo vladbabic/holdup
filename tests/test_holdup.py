@@ -117,6 +117,26 @@ def kill_if_alive(pid):
         pass
 
 
+def until(happened, seconds=30):
+    """Waits for something, because a busy Mac can take much longer than usual, and returns it."""
+    end = time.time() + seconds
+    while True:
+        result = happened()
+        if result:
+            return result
+        if time.time() > end:
+            raise AssertionError("it did not happen within %d s" % seconds)
+        time.sleep(0.05)
+
+
+def read(path):
+    try:
+        with open(path) as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
 class Finding(unittest.TestCase):
     def test_queued(self):
         for marked in QUEUED:
@@ -487,12 +507,7 @@ class Guard(unittest.TestCase):
                     "require('fs').writeFileSync('ready', String(c.pid)); setInterval(() => b.length, 1000)" % (extra, mb))
         p = subprocess.Popen(["node", "next", mode], cwd=folder)
         self.started.append(p)
-        ready = os.path.join(folder, "ready")
-        end = time.time() + 10
-        while not os.path.exists(ready) or not open(ready).read():
-            self.assertLess(time.time(), end)
-            time.sleep(0.05)
-        return p, int(open(ready).read())
+        return p, int(until(lambda: read(os.path.join(folder, "ready"))))
 
     def guard(self, after="1", state=None):
         env = dict(os.environ, HOLDUP_STATE=state or os.path.join(self.dir, "state"), HOLDUP_FAKE_AVAILABLE=self.fake,
@@ -500,7 +515,12 @@ class Guard(unittest.TestCase):
                    HOLDUP_GUARD_MIN_GB="0.15")
         p = subprocess.Popen([HOLDUP, "--guard"], env=env, stderr=subprocess.DEVNULL)
         self.started.append(p)
+        if not state:
+            until(self.beat)  # from now on it knows the servers and the simulators
         return p
+
+    def beat(self):
+        return holdup.read_json(os.path.join(self.dir, "state", "guard"), {})
 
     def test_stops_only_the_biggest_dev_server(self):
         small, _ = self.server("small", 200)
@@ -510,48 +530,44 @@ class Guard(unittest.TestCase):
         time.sleep(2.5)
         self.assertIsNone(big.poll())  # there is enough memory
         self.available(0.5)
-        big.wait(10)
-        time.sleep(1.5)
+        big.wait(30)
+        [entry] = until(self.logged)
         self.assertEqual(holdup.footprint(big_child), 0)
         self.assertIsNone(small.poll())
         self.assertIsNone(other.poll())
-        with open(os.path.join(self.dir, "state", "log.jsonl")) as f:
-            entry = json.loads(f.read())
         self.assertEqual((entry["label"], os.path.basename(entry["repo"])), ("dev server", "big"))
 
     def test_kills_one_that_does_not_end(self):
         stubborn, _ = self.server("stubborn", 300, extra="process.on('SIGTERM', () => {})")
         self.available(0.5)
         self.guard()
-        self.assertEqual(stubborn.wait(15), -signal.SIGKILL)
+        self.assertEqual(stubborn.wait(30), -signal.SIGKILL)
 
     def test_works_when_it_cannot_write_its_state(self):
         big, _ = self.server("big", 300)
         self.available(0.5)
         self.guard(state="/no/such/folder/x")
-        self.assertEqual(big.wait(15), -signal.SIGTERM)
+        self.assertEqual(big.wait(30), -signal.SIGTERM)
 
     def test_tells_when_it_will_stop_a_server(self):
         self.server("big", 300)
-        self.guard(after="30")
-        beat = os.path.join(self.dir, "state", "guard")
-        time.sleep(2.5)
-        self.assertIsNone(holdup.read_json(beat, {})["stop_at"])
+        self.guard(after="60")
+        self.assertIsNone(self.beat()["stop_at"])
+        low = time.time()
         self.available(0.5)
-        time.sleep(2.5)
-        self.assertAlmostEqual(holdup.read_json(beat, {})["stop_at"], time.time() + 29, delta=2)
-        env = dict(os.environ, HOLDUP_STATE=os.path.dirname(beat), HOLDUP_FAKE_AVAILABLE=self.fake,
+        stop_at = until(lambda: self.beat().get("stop_at"))
+        self.assertTrue(low + 60 <= stop_at <= time.time() + 60, stop_at - low)
+        env = dict(os.environ, HOLDUP_STATE=os.path.join(self.dir, "state"), HOLDUP_FAKE_AVAILABLE=self.fake,
                    HOLDUP_GUARD_ONLY=str(os.getpid()), HOLDUP_GUARD_MIN_GB="0.15", HOLDUP_CRITICAL_GB="1")
         stream = subprocess.Popen([HOLDUP, "--json"], env=env, stdout=subprocess.PIPE)
         shot = json.loads(stream.stdout.readline())
         stream.stdout.close()
         self.assertEqual(stream.wait(5), 0)  # it ends when nobody reads it any more
         self.assertEqual((shot["state"], shot["warning"]["repo"]), ("critical", "big"))
-        self.assertRegex(shot["warning"]["place"], r"\b2\d s$")
+        self.assertRegex(shot["warning"]["place"], r"^stops in \d\d s$")
         self.assertGreater(shot["warning"]["gb"], 0.2)
         self.available(20)
-        time.sleep(2.5)
-        self.assertIsNone(holdup.read_json(beat, {})["stop_at"])
+        until(lambda: "stop_at" in self.beat() and not self.beat().get("stop_at"))
 
     def guard_early(self, **env):
         """A guard for which a server is unused after 3 s, and memory is low below 5 GB and critical below 1 GB."""
@@ -560,11 +576,7 @@ class Guard(unittest.TestCase):
             return self.guard()
 
     def logged(self):
-        try:
-            with open(os.path.join(self.dir, "state", "log.jsonl")) as f:
-                return [json.loads(line) for line in f]
-        except OSError:
-            return []
+        return [json.loads(line) for line in read(os.path.join(self.dir, "state", "log.jsonl")).splitlines(True) if line.endswith("\n")]
 
     def test_low_memory_stops_only_a_server_that_nobody_uses(self):
         unused, _ = self.server("unused", 200)
@@ -573,7 +585,7 @@ class Guard(unittest.TestCase):
         time.sleep(5)
         self.assertEqual((unused.poll(), used.poll()), (None, None))  # there is enough memory
         self.available(3)
-        unused.wait(10)
+        unused.wait(30)
         time.sleep(4)
         self.assertIsNone(used.poll())
         [entry] = self.logged()
@@ -606,6 +618,20 @@ class Guard(unittest.TestCase):
             u.look(1120)  # a new app was started
             self.assertEqual(since(), [1060, 1120])
 
+    def test_a_short_look_does_not_take_a_hiccup_for_use(self):
+        cpu = {10: 5.0}
+        with mock.patch.multiple(holdup, my_dev_servers=lambda: [10], my_simulators=lambda: [], tree=lambda p: [p], born=lambda p: 1,
+                                 cpu_s=lambda p: cpu[p]):
+            u = holdup.Unused()
+            for now in range(1000, 1200):  # the guard looks more often while memory is low
+                cpu[10] += 0.007 if now % 10 == 0 else 0.0001
+                u.look(now)
+            self.assertEqual(u.seen[10]["since"], 1000)
+            for now in range(1200, 1220):  # light use adds up, however often the guard looks
+                cpu[10] += 0.02
+                u.look(now)
+            self.assertGreater(u.seen[10]["since"], 1200)
+
     def simulator(self, mb=300, shutdown="kill $(cat '%s')"):
         """A process that looks like a booted simulator, and a stand-in for simctl that can end it."""
         device = "AAAAAAAA-0000-4000-8000-%012X" % os.getpid()
@@ -624,11 +650,7 @@ class Guard(unittest.TestCase):
         return p, {"HOLDUP_SIMCTL": simctl, "HOLDUP_GUARD_SIMULATOR": device, "HOLDUP_SIMULATOR_IDLE_S": "3"}, device
 
     def calls(self):
-        try:
-            with open(os.path.join(self.dir, "calls")) as f:
-                return f.read().splitlines()
-        except OSError:
-            return []
+        return read(os.path.join(self.dir, "calls")).splitlines()
 
     def test_low_memory_shuts_down_an_unused_simulator(self):
         sim, env, device = self.simulator()
@@ -636,10 +658,9 @@ class Guard(unittest.TestCase):
         time.sleep(4.5)
         self.assertEqual((sim.poll(), self.calls()), (None, []))  # there is enough memory
         self.available(3)
-        sim.wait(10)
+        sim.wait(30)
         self.assertEqual(self.calls(), ["shutdown " + device])
-        time.sleep(0.5)
-        [entry] = self.logged()
+        [entry] = until(self.logged)
         self.assertEqual((entry["label"], entry["repo"]), ("simulator", "iOS simulator"))
 
     def test_critical_memory_takes_an_unused_simulator_before_a_used_server(self):
@@ -648,7 +669,8 @@ class Guard(unittest.TestCase):
         self.guard_early(HOLDUP_LOW_GB="0", HOLDUP_GUARD_PAUSE_S="60", **env)
         time.sleep(4.5)
         self.available(0.5)
-        sim.wait(10)
+        sim.wait(30)
+        until(self.logged)
         time.sleep(1.5)
         self.assertIsNone(used.poll())
 
@@ -658,7 +680,7 @@ class Guard(unittest.TestCase):
         self.guard_early(**env)
         time.sleep(4.5)
         self.available(3)
-        server.wait(10)  # the next one is stopped instead
+        server.wait(30)  # the next one is stopped instead
         self.assertIsNone(sim.poll())
         self.assertEqual(len(self.calls()), 1)
 
@@ -684,11 +706,12 @@ class Guard(unittest.TestCase):
         far.kill()
         far.wait()
         near = self.waiting_command(8.2)
-        unused.wait(10)
+        unused.wait(30)
         self.assertIsNone(near.poll())
         self.available(8.3)
-        self.assertEqual(near.wait(10), 0)
-        self.assertIn("a command waited for memory", [e for e in self.logged() if e["label"] == "dev server"][0]["stopped"])
+        self.assertEqual(near.wait(30), 0)
+        [entry] = until(lambda: [e for e in self.logged() if e["label"] == "dev server"])
+        self.assertIn("a command waited for memory", entry["stopped"])
 
     def test_finds_what_was_left_behind(self):
         rows = {
@@ -726,10 +749,7 @@ class Guard(unittest.TestCase):
             f.write("const b = Buffer.alloc(%d * 1e6, 1); setInterval(() => b.length, 1000)" % mb)
         out = subprocess.run(["/bin/sh", "-c", "node watch.js > /dev/null 2>&1 & echo $!"], cwd=folder, stdout=subprocess.PIPE).stdout
         self.addCleanup(kill_if_alive, int(out))
-        end = time.time() + 10
-        while holdup.footprint(int(out)) < mb * 1e6:
-            self.assertLess(time.time(), end)
-            time.sleep(0.05)
+        until(lambda: holdup.footprint(int(out)) > mb * 1e6)
         return int(out)
 
     def listed(self, **env):
@@ -795,7 +815,7 @@ class Guard(unittest.TestCase):
                 note(first, now)
             self.assertEqual(note(holdup.DevProcesses(), 2000), ("Unused for 16 min", True))
             self.assertEqual(note(holdup.DevProcesses(), 9000), ("Checking if it is used", False))  # nobody looked for too long
-            for broken in ("[]", "{\"at\": 9000}", "{\"at\": \"x\"}", "no json"):
+            for broken in ("[]", "{\"at\": 9000}", "{\"at\": 9000, \"seen\": {\"10\": {\"start\": 7, \"since\": 0, \"cpu\": {}}}}", "{\"at\": \"x\"}", "no json"):
                 with open(os.path.join(self.dir, "dev"), "w") as f:
                     f.write(broken)
                 self.assertEqual(note(holdup.DevProcesses(), 9001)[0], "Checking if it is used")

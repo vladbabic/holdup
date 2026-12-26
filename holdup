@@ -100,6 +100,7 @@ SWAPPING_S = _num("swapping_s", 30)
 LOW_GB = _num("low_gb", TOTAL_GB * 0.1)  # below this, the guard stops dev servers that nobody uses
 IDLE_S = _num("idle_s", 15 * 60)  # a dev server that did nothing for this long is not used
 IDLE_CPU = 0.005  # nothing means less than this part of one core. A forgotten Next.js server used 0.0001
+USE_S = 30  # use is judged over at least this long, because even an idle server is busy for a few ms now and then
 SIMULATOR_IDLE_S = _num("simulator_idle_s", 30 * 60)  # the same for an iOS simulator, which is slower to start again
 SIMULATOR_CPU = _num("simulator_cpu", 0.15)  # two unused ones took 0.01 to 0.08 of one core
 SIMCTL = os.environ.get("HOLDUP_SIMCTL") or "/Library/Developer/PrivateFrameworks/CoreSimulator.framework/Resources/bin/simctl"
@@ -1059,21 +1060,26 @@ class Unused:
         return [(pid, None) for pid in my_dev_servers()] + my_simulators()
 
     def look(self, now):
-        before, self.seen, passed = self.seen, {}, now - self.looked
+        before, self.seen = self.seen, {}
         found = self.find()
         rows = my_processes() if any(device for _, device in found) else {}
         for pid, device in found:
-            start, cpu, since = born(pid), {p: cpu_s(p) for p in tree(pid)}, now
-            old = before.get(pid)
+            start, cpu, old = born(pid), {p: cpu_s(p) for p in tree(pid)}, before.get(pid)
+            this = {"start": start, "cpu": cpu, "at": now, "since": now, "device": device, "new": True}
             if old and old["start"] == start:
+                passed = max(USE_S, now - old["at"])
                 spent = {p: max(0, s - old["cpu"].get(p, 0)) for p, s in cpu.items()}
                 if device:  # iOS itself is never quite still, so the apps that were installed on it count separately
                     apps = sum(s for p, s in spent.items() if "/Bundle/Application/" in rows.get(p, (0, ""))[1])
                     used = apps > IDLE_CPU * passed or sum(spent.values()) > SIMULATOR_CPU * passed
                 else:
                     used = sum(spent.values()) > IDLE_CPU * passed
-                since = now if used else old["since"]
-            self.seen[pid] = {"start": start, "cpu": cpu, "since": since, "device": device, "new": not (old and old["start"] == start)}
+                this["new"] = False
+                if not used:
+                    this["since"] = old["since"]
+                    if now - old["at"] < USE_S:  # go on counting from the same moment, so that light use adds up
+                        this.update(cpu=old["cpu"], at=old["at"])
+            self.seen[pid] = this
         self.looked = now
 
     def big(self, now):
@@ -1211,11 +1217,12 @@ class DevProcesses(Unused):
         try:
             shared = read_json(path, {}) if ours else {}
             if self.looked < shared.get("at", 0) <= now and now - shared["at"] < 300:
-                self.seen = {int(pid): dict(s, cpu={int(p): n for p, n in s["cpu"].items()}) for pid, s in shared["seen"].items()}
+                self.seen = {int(pid): dict({k: s[k] for k in ("start", "at", "since", "device", "new")},
+                                            cpu={int(p): n for p, n in s["cpu"].items()}) for pid, s in shared["seen"].items()}
                 self.looked = shared["at"]
         except (AttributeError, KeyError, TypeError, ValueError):
             pass  # not what we wrote
-        if now - self.looked < 30:
+        if now - self.looked < USE_S:
             return
         super().look(now)
         try:
